@@ -6,6 +6,14 @@ Versioning](https://semver.org/spec/v2.0.0.html) once it reaches
 
 ## Unreleased
 
+### `forkd pack --rootfs-zstd-level`
+
+The rootfs sidecar was always zstd -19, which suits a template packed once and
+pulled everywhere. A pack taken on every pause paid it each time: ~226 s for a
+3 GiB rootfs on 2 vCPUs, against ~4 s at level 3 for ~15% more bytes.
+`forkd pack --rootfs-zstd-level <1-22>` (or `FORKD_PACK_ROOTFS_ZSTD_LEVEL`)
+sets it; the default stays 19, and `forkd push` keeps 19.
+
 ### Reflink copies actually reflink
 
 `chain::reflink_copy` passed `0x40209409` as `FICLONE`; the real number is

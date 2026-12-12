@@ -186,13 +186,16 @@ const PACK_FORMAT_VERSION_V1: u32 = 1;
 ///
 /// Skips files that don't exist (older snapshots may not have all of
 /// these), but requires at least `vmstate` + `memory.bin` since those
-/// are the minimum for a usable snapshot.
+/// are the minimum for a usable snapshot. `rootfs_zstd_level` is the
+/// rootfs sidecar's zstd level ([`ROOTFS_SIDECAR_ZSTD_LEVEL`] for a pack
+/// published once and pulled everywhere).
 pub fn pack(
     tag: &str,
     description: Option<String>,
     base_image: Option<String>,
     snap_dir: &Path,
     out_path: &Path,
+    rootfs_zstd_level: i32,
 ) -> Result<Manifest> {
     // v0.5: peek at snapshot.json to decide v1 vs v2. A snapshot dir
     // with `parent_tag` set isn't self-restorable on its own — its
@@ -213,7 +216,15 @@ pub fn pack(
                 )
             })?
             .to_path_buf();
-        return pack_chain(tag, description, base_image, &snap_root, snap_dir, out_path);
+        return pack_chain(
+            tag,
+            description,
+            base_image,
+            &snap_root,
+            snap_dir,
+            out_path,
+            rootfs_zstd_level,
+        );
     }
 
     if !snap_dir.join("vmstate").exists() {
@@ -250,7 +261,7 @@ pub fn pack(
     // snapshot records no rootfs or the file is missing; in that case
     // the pack is produced without a portable rootfs and will only
     // restore on the packing host.
-    let rootfs = emit_rootfs_sidecar(snap_dir, out_path)?;
+    let rootfs = emit_rootfs_sidecar(snap_dir, out_path, rootfs_zstd_level)?;
     // Review #295 blocker 2 / 2026-08-22: when a portable sidecar was
     // emitted, rootfs.ext4 is NOT in the tar body and must NOT be listed
     // in `manifest.files` — otherwise unpack's verification (which checks
@@ -331,6 +342,7 @@ pub fn pack_chain(
     snap_root: &Path,
     head_dir: &Path,
     out_path: &Path,
+    rootfs_zstd_level: i32,
 ) -> Result<Manifest> {
     // Walk parent edges back to a base. Each link is identified by its
     // *local* on-disk tag (= the snapshot dir name), not the head's
@@ -433,7 +445,7 @@ pub fn pack_chain(
         chain: chain_meta.clone(),
         // Chain links share the base rootfs; ship the head's (every
         // link's vmstate reopens the same /var/cache/forkd path). #242.
-        rootfs: emit_rootfs_sidecar(head_dir, out_path)?,
+        rootfs: emit_rootfs_sidecar(head_dir, out_path, rootfs_zstd_level)?,
     };
 
     let manifest_toml = toml::to_string_pretty(&manifest).context("serialize manifest")?;
@@ -881,10 +893,13 @@ fn hex(bytes: &[u8]) -> String {
     s
 }
 
-/// zstd compression level for rootfs sidecars. Level 19 (vs the pack's
-/// default 3) buys ~25% on a real filesystem image — worth it because a
+/// Default zstd level for rootfs sidecars. Level 19 (vs the pack's
+/// default 3) buys ~25% on a real filesystem image — worth it when a
 /// sidecar is compressed once at pack time and downloaded by everyone.
-const ROOTFS_SIDECAR_ZSTD_LEVEL: i32 = 19;
+/// A pack made on every pause pays it each time (~226 s for a 3 GiB
+/// rootfs on 2 vCPUs, ~4 s at level 3), so `forkd pack` takes the level
+/// as `--rootfs-zstd-level`.
+pub const ROOTFS_SIDECAR_ZSTD_LEVEL: i32 = 19;
 
 /// Sidecar filename for a rootfs with the given uncompressed sha256.
 /// Content-addressed (sha-named) so two packs sharing a base rootfs
@@ -901,7 +916,7 @@ pub fn rootfs_sidecar_name(sha256: &str) -> String {
 /// Returns `Ok(None)` (with a warning) when the snapshot doesn't record
 /// a rootfs path or the file is missing — the pack is still produced,
 /// just not portable off the packing host.
-fn emit_rootfs_sidecar(snap_dir: &Path, pack_path: &Path) -> Result<Option<RootfsRef>> {
+fn emit_rootfs_sidecar(snap_dir: &Path, pack_path: &Path, level: i32) -> Result<Option<RootfsRef>> {
     let rootfs_path = match read_local_snapshot_meta(snap_dir).and_then(|m| m.rootfs) {
         Some(p) => p,
         None => {
@@ -937,12 +952,12 @@ fn emit_rootfs_sidecar(snap_dir: &Path, pack_path: &Path) -> Result<Option<Rootf
         );
     } else {
         eprintln!(
-            "==> compressing rootfs sidecar {} (zstd -{ROOTFS_SIDECAR_ZSTD_LEVEL}, {} → once per base)...",
+            "==> compressing rootfs sidecar {} (zstd -{level}, {})...",
             sidecar.file_name().unwrap_or_default().to_string_lossy(),
             human_bytes(size),
         );
         let t = Instant::now();
-        compress_file(&rootfs_path, &sidecar, ROOTFS_SIDECAR_ZSTD_LEVEL)?;
+        compress_file(&rootfs_path, &sidecar, level)?;
         let csize = std::fs::metadata(&sidecar).map(|m| m.len()).unwrap_or(0);
         eprintln!(
             "    {} → {} ({:.1}× ) in {:.1}s",
@@ -1377,7 +1392,15 @@ mod tests {
         .unwrap();
 
         let pack_out = tmp.path().join("out.tar.zst");
-        let m = pack("test/demo", Some("smoke".into()), None, &src, &pack_out).expect("pack");
+        let m = pack(
+            "test/demo",
+            Some("smoke".into()),
+            None,
+            &src,
+            &pack_out,
+            ROOTFS_SIDECAR_ZSTD_LEVEL,
+        )
+        .expect("pack");
         assert_eq!(m.tag, "test/demo");
         assert!(pack_out.exists());
         assert!(pack_out.metadata().unwrap().len() > 0);
@@ -1423,7 +1446,15 @@ mod tests {
         .unwrap();
 
         let pack_out = tmp.path().join("out.tar.zst");
-        let m = pack("test/with-rootfs", None, None, &src, &pack_out).expect("pack");
+        let m = pack(
+            "test/with-rootfs",
+            None,
+            None,
+            &src,
+            &pack_out,
+            ROOTFS_SIDECAR_ZSTD_LEVEL,
+        )
+        .expect("pack");
         // A portable sidecar was emitted and rootfs.ext4 is NOT in the
         // manifest files list (it lives only in the sidecar).
         assert!(
@@ -1538,7 +1569,15 @@ mod tests {
         .unwrap();
 
         let pack_out = tmp.path().join("base.tar.zst");
-        let manifest = pack("py-base", None, None, &base_dir, &pack_out).unwrap();
+        let manifest = pack(
+            "py-base",
+            None,
+            None,
+            &base_dir,
+            &pack_out,
+            ROOTFS_SIDECAR_ZSTD_LEVEL,
+        )
+        .unwrap();
         assert_eq!(
             manifest.forkd_pack_version, PACK_FORMAT_VERSION_V1,
             "base snapshots must keep emitting v1 so older clients can still unpack them"
@@ -1555,7 +1594,15 @@ mod tests {
         let (head_tag, head_dir) = build_chain_fixture(&snap_root);
 
         let pack_out = tmp.path().join("chain.tar.zst");
-        let manifest = pack(&head_tag, None, None, &head_dir, &pack_out).unwrap();
+        let manifest = pack(
+            &head_tag,
+            None,
+            None,
+            &head_dir,
+            &pack_out,
+            ROOTFS_SIDECAR_ZSTD_LEVEL,
+        )
+        .unwrap();
         assert_eq!(manifest.forkd_pack_version, 2);
         assert_eq!(manifest.chain.len(), 2);
         assert_eq!(manifest.chain[0].tag, "py-base");
@@ -1582,7 +1629,15 @@ mod tests {
         let (head_tag, head_dir) = build_chain_fixture(&snap_root);
 
         let pack_out = tmp.path().join("chain.tar.zst");
-        let _ = pack(&head_tag, None, None, &head_dir, &pack_out).unwrap();
+        let _ = pack(
+            &head_tag,
+            None,
+            None,
+            &head_dir,
+            &pack_out,
+            ROOTFS_SIDECAR_ZSTD_LEVEL,
+        )
+        .unwrap();
 
         let unpack_root = tmp.path().join("dst");
         std::fs::create_dir(&unpack_root).unwrap();

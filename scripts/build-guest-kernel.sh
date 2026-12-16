@@ -181,7 +181,7 @@ time make vmlinux -j"$(nproc)" 2>&1 | tail -3
 
 echo "==> built:"
 ls -la vmlinux
-file vmlinux | head -1
+command -v file >/dev/null && file vmlinux | head -1 || true
 
 if [ "$OUT_PATH" != "" ]; then
     INSTALL_DIR="$(dirname "$OUT_PATH")"

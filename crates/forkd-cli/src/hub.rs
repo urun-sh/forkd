@@ -1494,6 +1494,75 @@ mod tests {
         );
     }
 
+    /// A pause pack reads the multi-GiB rootfs ONCE: the sidecar's content
+    /// address is hashed in the same pass that compresses it. The digest it
+    /// returns is the rootfs's own sha256, and the sidecar decodes back to it.
+    #[test]
+    fn compress_file_hashed_returns_the_source_sha() {
+        use std::io::{Seek, SeekFrom, Write};
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("rootfs.ext4");
+        {
+            let mut f = std::fs::File::create(&src).unwrap();
+            f.write_all(&vec![0x5Au8; 300 * 1024]).unwrap();
+            f.seek(SeekFrom::Start(3 * 1024 * 1024)).unwrap(); // a hole
+            f.write_all(b"tail").unwrap();
+        }
+        let sidecar = tmp.path().join("rootfs.zst");
+        let sha = compress_file_hashed(&src, &sidecar, 3).expect("compress");
+        assert_eq!(sha, sha256_file(&src).unwrap());
+        let out = tmp.path().join("out.ext4");
+        place_rootfs_sidecar(&sidecar, &out, &sha).expect("the sidecar decodes to the hashed bytes");
+    }
+
+    /// The single-pass sidecar still honours content addressing: a pack whose
+    /// sidecar already sits next to it keeps that file, and no temporary
+    /// file is left behind either way.
+    #[test]
+    fn pack_keeps_an_existing_sidecar_and_leaves_no_partial() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("vmstate"), b"vmstate-bytes").unwrap();
+        std::fs::write(src.join("memory.bin"), vec![0u8; 4096]).unwrap();
+        let rootfs = src.join("rootfs.ext4");
+        std::fs::write(&rootfs, vec![0x11u8; 8192]).unwrap();
+        std::fs::write(
+            src.join("snapshot.json"),
+            format!(
+                r#"{{"vmstate":"x","memory":"y","rootfs":"{}","volumes":[]}}"#,
+                rootfs.display()
+            ),
+        )
+        .unwrap();
+        let out_dir = tmp.path().join("out");
+        std::fs::create_dir(&out_dir).unwrap();
+        let sidecar = out_dir.join(rootfs_sidecar_name(&sha256_file(&rootfs).unwrap()));
+
+        let m = pack("t/a", None, None, &src, &out_dir.join("a.tar.zst"), 3).expect("first pack");
+        assert!(sidecar.exists());
+        assert_eq!(m.rootfs.unwrap().sha256, sha256_file(&rootfs).unwrap());
+        std::fs::write(&sidecar, b"already-published").unwrap();
+        pack("t/b", None, None, &src, &out_dir.join("b.tar.zst"), 3).expect("second pack");
+        assert_eq!(
+            std::fs::read(&sidecar).unwrap(),
+            b"already-published",
+            "an existing content-addressed sidecar is kept, never rewritten"
+        );
+        let mut names: Vec<String> = std::fs::read_dir(&out_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        let mut want = vec![
+            "a.tar.zst".to_string(),
+            "b.tar.zst".to_string(),
+            sidecar.file_name().unwrap().to_string_lossy().into_owned(),
+        ];
+        want.sort();
+        assert_eq!(names, want, "only the packs and the one sidecar");
+    }
+
     // Path-traversal rejection is intentionally not unit-tested here:
     // the `tar` crate's `Builder::append_data()` refuses to *write* an
     // entry with `..` segments, so we can't craft a malicious archive

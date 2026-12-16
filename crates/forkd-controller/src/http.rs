@@ -2249,12 +2249,18 @@ async fn branch_sandbox(
         // guard kills firecracker and releases the netns index (review #282 r3).
         let mut new_branch_count: Option<u32> = None;
         if finish_state.registry.get_sandbox(&finish_id).is_some() {
-            finish_state.live_vms.lock().insert(finish_id.clone(), vm_guard.into_vm());
+            finish_state
+                .live_vms
+                .lock()
+                .insert(finish_id.clone(), vm_guard.into_vm());
             // Phase 1d: record this BRANCH's memory.bin as the chain head
             // for the next diff BRANCH. Both Full and Diff modes clear the
             // dirty bitmap, so EITHER mode's output is the correct base for
             // the next diff regardless of which mode produced it.
-            match finish_state.registry.mark_branched(&finish_id, new_chain_head) {
+            match finish_state
+                .registry
+                .mark_branched(&finish_id, new_chain_head)
+            {
                 Ok(count) => new_branch_count = count,
                 Err(e) => {
                     tracing::warn!(sandbox = %finish_id, error = %e, "failed to persist last_branch_memory_path");
@@ -2265,13 +2271,21 @@ async fn branch_sandbox(
             // and releases the netns index (review #282 r3).
             drop(vm_guard);
         }
-        Ok((snap_or_err, pause_ms, diff_metrics, live_worker, new_branch_count, slot))
+        Ok((
+            snap_or_err,
+            pause_ms,
+            diff_metrics,
+            live_worker,
+            new_branch_count,
+            slot,
+        ))
     });
-    let (snap_or_err, pause_ms, diff_metrics, live_worker, new_branch_count, _slot) = match finish.await {
-        Ok(Ok(t)) => t,
-        Ok(Err(msg)) => return server_error(&msg),
-        Err(e) => return server_error(&format!("branch task failed: {e}")),
-    };
+    let (snap_or_err, pause_ms, diff_metrics, live_worker, new_branch_count, _slot) =
+        match finish.await {
+            Ok(Ok(t)) => t,
+            Ok(Err(msg)) => return server_error(&msg),
+            Err(e) => return server_error(&format!("branch task failed: {e}")),
+        };
 
     let mut snap = match snap_or_err {
         Ok(s) => s,
@@ -3833,7 +3847,10 @@ mod tests {
                 );
             }
         });
-        let mut guest = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        let mut guest = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
         let vm = forkd_vmm::Vm::adopt(guest.id(), sock, dir.path().join("console"), None, None)
             .expect("adopt the stand-in VM");
         state.live_vms.lock().insert(sandbox_id.clone(), vm);
@@ -3843,11 +3860,16 @@ mod tests {
             .method("POST")
             .uri(format!("/v1/sandboxes/{sandbox_id}/branch"))
             .header("content-type", "application/json")
-            .body(Body::from(serde_json::json!({ "tag": "ckpt-hangup" }).to_string()))
+            .body(Body::from(
+                serde_json::json!({ "tag": "ckpt-hangup" }).to_string(),
+            ))
             .unwrap();
         let hung_up =
             tokio::time::timeout(std::time::Duration::from_millis(300), app.oneshot(req)).await;
-        assert!(hung_up.is_err(), "the branch must still be running when the client hangs up");
+        assert!(
+            hung_up.is_err(),
+            "the branch must still be running when the client hangs up"
+        );
 
         // Let the abandoned branch finish (the pause refusal lands at ~1.5 s).
         tokio::time::sleep(std::time::Duration::from_millis(3000)).await;

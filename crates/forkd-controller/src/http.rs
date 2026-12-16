@@ -1954,7 +1954,7 @@ async fn branch_sandbox(
     type LiveWorkerSlot = Option<LiveBranchWorker>;
     #[cfg(not(target_os = "linux"))]
     type LiveWorkerSlot = Option<()>;
-    let task_result = tokio::task::spawn_blocking(
+    let blocking = tokio::task::spawn_blocking(
         move || -> (
             VmNetnsGuard,
             anyhow::Result<forkd_vmm::Snapshot>,
@@ -2224,41 +2224,68 @@ async fn branch_sandbox(
             })();
             (vm, snap_result, pause_ms, diff_metrics, live_worker_out)
         },
-    )
-    .await;
+    );
 
-    let (vm_guard, snap_or_err, pause_ms, diff_metrics, live_worker) = match task_result {
-        Ok(t) => t,
-        Err(e) => {
+    // Finish in a detached task: a client that hangs up mid-BRANCH (an
+    // 8 GiB guest's memory.bin outlived a 30 s caller timeout on dev sea2,
+    // 2026-12-16) drops this handler, and the VM must still go back into
+    // live_vms. Awaited inline, the cancelled handler stranded it, and the
+    // abandoned task's guard then killed the source sandbox. The task hands
+    // the slot back, so the tag stays reserved until the VM is back.
+    let finish_state = s.clone();
+    let finish_id = id.clone();
+    let new_chain_head = snap_dir.join("memory.bin");
+    let finish = tokio::spawn(async move {
+        let slot = _slot;
+        let (vm_guard, snap_or_err, pause_ms, diff_metrics, live_worker) = match blocking.await {
+            Ok(t) => t,
             // Blocking task panicked; the guard's Drop already ran during
             // the panic unwind, killing firecracker and releasing the netns
             // index. No further cleanup needed.
-            return server_error(&format!("blocking task panicked: {e}"));
-        }
-    };
-
-    // Re-insert the source sandbox into live_vms. If a DELETE happened during
-    // the branching window, the entry is gone from the registry; dropping the
-    // guard kills firecracker and releases the netns index (review #282 r3).
-    let mut new_branch_count: Option<u32> = None;
-    if s.registry.get_sandbox(&id).is_some() {
-        s.live_vms.lock().insert(id.clone(), vm_guard.into_vm());
-        // Phase 1d: record this BRANCH's memory.bin as the chain head
-        // for the next diff BRANCH. Both Full and Diff modes clear the
-        // dirty bitmap, so EITHER mode's output is the correct base for
-        // the next diff regardless of which mode produced it.
-        let new_chain_head = snap_dir.join("memory.bin");
-        match s.registry.mark_branched(&id, new_chain_head) {
-            Ok(count) => new_branch_count = count,
-            Err(e) => {
-                tracing::warn!(sandbox = %id, error = %e, "failed to persist last_branch_memory_path");
+            Err(e) => return Err(format!("blocking task panicked: {e}")),
+        };
+        // Re-insert the source sandbox into live_vms. If a DELETE happened during
+        // the branching window, the entry is gone from the registry; dropping the
+        // guard kills firecracker and releases the netns index (review #282 r3).
+        let mut new_branch_count: Option<u32> = None;
+        if finish_state.registry.get_sandbox(&finish_id).is_some() {
+            finish_state
+                .live_vms
+                .lock()
+                .insert(finish_id.clone(), vm_guard.into_vm());
+            // Phase 1d: record this BRANCH's memory.bin as the chain head
+            // for the next diff BRANCH. Both Full and Diff modes clear the
+            // dirty bitmap, so EITHER mode's output is the correct base for
+            // the next diff regardless of which mode produced it.
+            match finish_state
+                .registry
+                .mark_branched(&finish_id, new_chain_head)
+            {
+                Ok(count) => new_branch_count = count,
+                Err(e) => {
+                    tracing::warn!(sandbox = %finish_id, error = %e, "failed to persist last_branch_memory_path");
+                }
             }
+        } else {
+            // DELETE happened during BRANCH: guard's Drop kills firecracker
+            // and releases the netns index (review #282 r3).
+            drop(vm_guard);
         }
-    } else {
-        // DELETE happened during BRANCH: guard's Drop kills firecracker
-        // and releases the netns index (review #282 r3).
-        drop(vm_guard);
-    }
+        Ok((
+            snap_or_err,
+            pause_ms,
+            diff_metrics,
+            live_worker,
+            new_branch_count,
+            slot,
+        ))
+    });
+    let (snap_or_err, pause_ms, diff_metrics, live_worker, new_branch_count, _slot) =
+        match finish.await {
+            Ok(Ok(t)) => t,
+            Ok(Err(msg)) => return server_error(&msg),
+            Err(e) => return server_error(&format!("branch task failed: {e}")),
+        };
 
     let mut snap = match snap_or_err {
         Ok(s) => s,
@@ -3773,6 +3800,90 @@ mod tests {
             s.contains("some-other-base") && s.contains("py-base"),
             "error must name both expected and actual: {s}"
         );
+    }
+
+    /// A BRANCH whose client hangs up mid-snapshot must leave the sandbox
+    /// alive and registered. Dev sea2 2026-12-16: an 8 GiB guest's branch
+    /// outlived the caller's 30 s timeout; the cancelled handler never put
+    /// the VM back, and the abandoned task's guard killed it, so the pause
+    /// destroyed the sandbox (every later call: 404 "sandbox not found").
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn branch_survives_its_client_hanging_up() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        let state = test_state();
+        write_base_snapshot(&state, "py-base");
+        let sandbox_id = register_fake_sandbox(&state, "py-base");
+
+        // A stand-in firecracker: answers the adopt probe at once, then
+        // takes 1.5 s to refuse the pause, so the branch is still running
+        // when its client gives up.
+        let dir = tempfile::TempDir::new().unwrap();
+        let sock = dir.path().join("fc.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut conn) = conn else { return };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match conn.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let (status, body) = if buf.starts_with(b"GET /vm/config") {
+                    ("200 OK", "{}")
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    ("400 Bad Request", r#"{"fault_message":"fake firecracker"}"#)
+                };
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let mut guest = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let vm = forkd_vmm::Vm::adopt(guest.id(), sock, dir.path().join("console"), None, None)
+            .expect("adopt the stand-in VM");
+        state.live_vms.lock().insert(sandbox_id.clone(), vm);
+
+        let app = router(state.clone());
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/v1/sandboxes/{sandbox_id}/branch"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({ "tag": "ckpt-hangup" }).to_string(),
+            ))
+            .unwrap();
+        let hung_up =
+            tokio::time::timeout(std::time::Duration::from_millis(300), app.oneshot(req)).await;
+        assert!(
+            hung_up.is_err(),
+            "the branch must still be running when the client hangs up"
+        );
+
+        // Let the abandoned branch finish (the pause refusal lands at ~1.5 s).
+        tokio::time::sleep(std::time::Duration::from_millis(3000)).await;
+        assert!(
+            state.live_vms.lock().contains_key(&sandbox_id),
+            "the sandbox's VM must be back in live_vms after the abandoned branch"
+        );
+        assert!(
+            guest.try_wait().unwrap().is_none(),
+            "the sandbox's VM process must still be running"
+        );
+        state.live_vms.lock().remove(&sandbox_id);
+        let _ = guest.kill();
+        let _ = guest.wait();
     }
 
     #[tokio::test]

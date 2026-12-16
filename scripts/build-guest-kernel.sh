@@ -2,9 +2,10 @@
 # Build a forkd-compatible vmlinux from a recent Linux LTS source.
 #
 # This is the build recipe behind `/var/lib/forkd/kernels/vmlinux`
-# shipped with forkd v0.5.1 and later. Reproducible: same inputs
-# (kernel branch + FC reference config) → byte-equivalent vmlinux
-# modulo build environment.
+# shipped with forkd v0.5.1 and later. Reproducible: the same inputs
+# (kernel branch + FC reference config + fragment) built with the same
+# compiler give a byte-identical vmlinux. The build stamp below is fixed
+# for that; the compiler version is still part of the bytes.
 #
 # Why this exists
 # ---------------
@@ -76,6 +77,14 @@ WORK_DIR="${WORK_DIR:-/tmp/forkd-kernel-build}"
 FC_VERSION="${FC_VERSION:-v1.13.0}"
 OUT_PATH="${OUT_PATH-/var/lib/forkd/kernels/vmlinux}"   # OUT_PATH= (empty) builds without installing
 ARCH="${ARCH:-x86_64}"
+# Fixed build stamp (UTS_VERSION, LINUX_COMPILE_BY/HOST, the build counter):
+# otherwise the date and the build host land in the image, and a sha256 pin on
+# a published vmlinux (forkd release asset, node bootstrap) cannot match a
+# rebuild. Override any of them to stamp a local build.
+export KBUILD_BUILD_TIMESTAMP="${KBUILD_BUILD_TIMESTAMP:-2025-01-01 00:00:00 UTC}"
+export KBUILD_BUILD_USER="${KBUILD_BUILD_USER:-forkd}"
+export KBUILD_BUILD_HOST="${KBUILD_BUILD_HOST:-forkd}"
+export KBUILD_BUILD_VERSION="${KBUILD_BUILD_VERSION:-1}"
 
 # v6.6 -> 6.6; microvm-kernel-6.1.141-8.249.amzn2023 -> 6.1.141
 VERSION_NUMBER="${KERNEL_BRANCH#v}"

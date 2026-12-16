@@ -507,6 +507,16 @@ enum Cmd {
         /// Upstream base image (e.g. `python:3.12-slim`). Informational.
         #[arg(long)]
         base_image: Option<String>,
+        /// zstd level of the rootfs sidecar. The default (19) suits a
+        /// pack published once and pulled everywhere; a pack taken on
+        /// every pause wants a fast level (3).
+        #[arg(
+            long,
+            env = "FORKD_PACK_ROOTFS_ZSTD_LEVEL",
+            default_value_t = hub::ROOTFS_SIDECAR_ZSTD_LEVEL,
+            value_parser = clap::value_parser!(i32).range(1..=22)
+        )]
+        rootfs_zstd_level: i32,
     },
     /// Unpack a `.forkd-snapshot.tar.zst` into a local snapshot tag.
     ///
@@ -984,7 +994,8 @@ fn main() -> Result<()> {
             out,
             description,
             base_image,
-        } => pack_cmd(tag, out, description, base_image),
+            rootfs_zstd_level,
+        } => pack_cmd(tag, out, description, base_image, rootfs_zstd_level),
         Cmd::Unpack { path, tag, force } => unpack_cmd(path, tag, force),
         Cmd::Pull {
             target,
@@ -1176,6 +1187,7 @@ fn pack_cmd(
     out: Option<PathBuf>,
     description: Option<String>,
     base_image: Option<String>,
+    rootfs_zstd_level: i32,
 ) -> Result<()> {
     validate_tag(&tag)?;
     let snap_dir = snapshot_dir(&tag);
@@ -1198,7 +1210,14 @@ fn pack_cmd(
 
     eprintln!("==> packing snapshot '{tag}' → {}", out_path.display());
     let t = Instant::now();
-    let manifest = hub::pack(&tag, description, base_image, &snap_dir, &out_path)?;
+    let manifest = hub::pack(
+        &tag,
+        description,
+        base_image,
+        &snap_dir,
+        &out_path,
+        rootfs_zstd_level,
+    )?;
     let written = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
     // v0.5: chain (v2) packs declare files under `chain[].files` rather
     // than the top-level `files`. Sum both so the compression-ratio
@@ -1822,7 +1841,14 @@ fn push_cmd(
 
     eprintln!("==> packing snapshot '{tag}' → {}", tmp_pack.display());
     let t = Instant::now();
-    let manifest = hub::pack(&tag, description, base_image, &snap_dir, &tmp_pack)?;
+    let manifest = hub::pack(
+        &tag,
+        description,
+        base_image,
+        &snap_dir,
+        &tmp_pack,
+        hub::ROOTFS_SIDECAR_ZSTD_LEVEL,
+    )?;
     let pack_size = std::fs::metadata(&tmp_pack).map(|m| m.len()).unwrap_or(0);
     let total_uncompressed: u64 = manifest.files.iter().map(|f| f.size).sum();
     eprintln!(

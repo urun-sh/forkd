@@ -240,21 +240,6 @@ pub fn pack(
         );
     }
 
-    let mut files: Vec<FileEntry> = Vec::new();
-    for name in SNAPSHOT_FILES {
-        let path = snap_dir.join(name);
-        if !path.exists() {
-            continue;
-        }
-        let meta = std::fs::metadata(&path).with_context(|| format!("stat {}", path.display()))?;
-        let sha = sha256_file(&path)?;
-        files.push(FileEntry {
-            path: (*name).to_string(),
-            size: meta.len(),
-            sha256: sha,
-        });
-    }
-
     // #242 / review #295 r6: ship the rootfs as a content-addressed
     // `.rootfs.zst` sidecar next to the pack — the SINGLE portable
     // rootfs transport. Returns `Ok(None)` (with a warning) when the
@@ -268,13 +253,26 @@ pub fn pack(
     // every declared file BEFORE satisfy_rootfs runs) would hash the
     // missing extracted rootfs and fail before the sidecar could ever be
     // placed. The sidecar carries the rootfs integrity itself via
-    // RootfsRef.sha256.
+    // RootfsRef.sha256. Skipped before hashing: a branch's rootfs lives in
+    // the snapshot dir, and hashing it here would read it a second time.
     let rootfs_filename: Option<String> = rootfs
         .as_ref()
         .and_then(|r| Path::new(&r.target_path).file_name())
         .map(|s| s.to_string_lossy().into_owned());
-    if let Some(ref rf) = rootfs_filename {
-        files.retain(|e| e.path != *rf);
+
+    let mut files: Vec<FileEntry> = Vec::new();
+    for name in SNAPSHOT_FILES {
+        let path = snap_dir.join(name);
+        if !path.exists() || rootfs_filename.as_deref() == Some(*name) {
+            continue;
+        }
+        let meta = std::fs::metadata(&path).with_context(|| format!("stat {}", path.display()))?;
+        let sha = sha256_file(&path)?;
+        files.push(FileEntry {
+            path: (*name).to_string(),
+            size: meta.len(),
+            sha256: sha,
+        });
     }
 
     let manifest = Manifest {
@@ -938,41 +936,74 @@ fn emit_rootfs_sidecar(snap_dir: &Path, pack_path: &Path, level: i32) -> Result<
         return Ok(None);
     }
 
-    let sha = sha256_file(&rootfs_path)?;
     let size = std::fs::metadata(&rootfs_path)?.len();
-    let sidecar = pack_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(rootfs_sidecar_name(&sha));
-
-    if sidecar.exists() {
-        eprintln!(
-            "==> rootfs sidecar {} already present — dedup hit, skipping recompress",
-            sidecar.file_name().unwrap_or_default().to_string_lossy()
-        );
-    } else {
+    let out_dir = match pack_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    // A pause pack writes into a fresh directory, so no sidecar can already
+    // be there: hash the rootfs in the pass that compresses it and read the
+    // multi-GiB file once. Only when a sidecar already sits beside the pack
+    // (a template re-pack sharing a base) is a dedup hit possible; hash
+    // first then, and skip the recompress on a hit.
+    let sidecar_present = std::fs::read_dir(out_dir)
+        .with_context(|| format!("list {}", out_dir.display()))?
+        .filter_map(|e| e.ok())
+        .any(|e| e.file_name().to_string_lossy().ends_with(".rootfs.zst"));
+    let t = Instant::now();
+    let (sha, sidecar) = if sidecar_present {
+        let sha = sha256_file(&rootfs_path)?;
+        let sidecar = out_dir.join(rootfs_sidecar_name(&sha));
+        if sidecar.exists() {
+            eprintln!(
+                "==> rootfs sidecar {} already present — dedup hit, skipping recompress",
+                sidecar.file_name().unwrap_or_default().to_string_lossy()
+            );
+            return Ok(Some(rootfs_ref(&rootfs_path, sha, size)));
+        }
         eprintln!(
             "==> compressing rootfs sidecar {} (zstd -{level}, {})...",
             sidecar.file_name().unwrap_or_default().to_string_lossy(),
             human_bytes(size),
         );
-        let t = Instant::now();
-        compress_file(&rootfs_path, &sidecar, level)?;
-        let csize = std::fs::metadata(&sidecar).map(|m| m.len()).unwrap_or(0);
+        compress_file_hashed(&rootfs_path, &sidecar, level)?;
+        (sha, sidecar)
+    } else {
         eprintln!(
-            "    {} → {} ({:.1}× ) in {:.1}s",
+            "==> compressing + hashing rootfs sidecar (zstd -{level}, {}, one pass)...",
             human_bytes(size),
-            human_bytes(csize),
-            if csize > 0 {
-                size as f64 / csize as f64
-            } else {
-                0.0
-            },
-            t.elapsed().as_secs_f64(),
         );
-    }
+        let partial = out_dir.join(format!(".rootfs.zst.partial-{}", std::process::id()));
+        let sha = match compress_file_hashed(&rootfs_path, &partial, level) {
+            Ok(sha) => sha,
+            Err(e) => {
+                let _ = std::fs::remove_file(&partial);
+                return Err(e);
+            }
+        };
+        let sidecar = out_dir.join(rootfs_sidecar_name(&sha));
+        std::fs::rename(&partial, &sidecar)
+            .with_context(|| format!("rename {} → {}", partial.display(), sidecar.display()))?;
+        (sha, sidecar)
+    };
+    let csize = std::fs::metadata(&sidecar).map(|m| m.len()).unwrap_or(0);
+    eprintln!(
+        "    {} → {} {} ({:.1}× ) in {:.1}s",
+        human_bytes(size),
+        sidecar.file_name().unwrap_or_default().to_string_lossy(),
+        human_bytes(csize),
+        if csize > 0 {
+            size as f64 / csize as f64
+        } else {
+            0.0
+        },
+        t.elapsed().as_secs_f64(),
+    );
+    Ok(Some(rootfs_ref(&rootfs_path, sha, size)))
+}
 
-    Ok(Some(RootfsRef {
+fn rootfs_ref(rootfs_path: &Path, sha: String, size: u64) -> RootfsRef {
+    RootfsRef {
         // Review #295 r9 blocker 2: target_path is the packing host's
         // ABSOLUTE rootfs path, recorded verbatim. Firecracker serializes
         // the drive `path_on_host` into the binary vmstate and reopens
@@ -989,17 +1020,37 @@ fn emit_rootfs_sidecar(snap_dir: &Path, pack_path: &Path, level: i32) -> Result<
         target_path: rootfs_path.to_string_lossy().into_owned(),
         sha256: sha,
         size,
-    }))
+    }
 }
 
-/// zstd-compress `src` → `dst` at `level`. Used for rootfs sidecars.
-fn compress_file(src: &Path, dst: &Path, level: i32) -> Result<()> {
-    let mut input = File::open(src).with_context(|| format!("open {}", src.display()))?;
+/// Hashes what [`compress_file_hashed`] reads, so the sha256 costs no
+/// second read of the file.
+struct HashingReader<R> {
+    inner: R,
+    hasher: Sha256,
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+}
+
+/// zstd-compress `src` → `dst` at `level` and return the sha256 of the
+/// uncompressed bytes, reading `src` once. Used for rootfs sidecars.
+fn compress_file_hashed(src: &Path, dst: &Path, level: i32) -> Result<String> {
+    let input = File::open(src).with_context(|| format!("open {}", src.display()))?;
     let output = File::create(dst).with_context(|| format!("create {}", dst.display()))?;
     let mut enc = zstd::Encoder::new(output, level).context("init zstd encoder")?;
-    io::copy(&mut input, &mut enc).with_context(|| format!("compress {}", src.display()))?;
+    let mut reader = HashingReader {
+        inner: io::BufReader::with_capacity(1 << 20, input),
+        hasher: Sha256::new(),
+    };
+    io::copy(&mut reader, &mut enc).with_context(|| format!("compress {}", src.display()))?;
     enc.finish().context("finish zstd stream")?;
-    Ok(())
+    Ok(hex(&reader.hasher.finalize()))
 }
 
 /// Decompress a `.rootfs.zst` sidecar (`src`) → `dst`, verifying the
@@ -1494,6 +1545,76 @@ mod tests {
         );
     }
 
+    /// A pause pack reads the multi-GiB rootfs ONCE: the sidecar's content
+    /// address is hashed in the same pass that compresses it. The digest it
+    /// returns is the rootfs's own sha256, and the sidecar decodes back to it.
+    #[test]
+    fn compress_file_hashed_returns_the_source_sha() {
+        use std::io::{Seek, SeekFrom, Write};
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("rootfs.ext4");
+        {
+            let mut f = std::fs::File::create(&src).unwrap();
+            f.write_all(&vec![0x5Au8; 300 * 1024]).unwrap();
+            f.seek(SeekFrom::Start(3 * 1024 * 1024)).unwrap(); // a hole
+            f.write_all(b"tail").unwrap();
+        }
+        let sidecar = tmp.path().join("rootfs.zst");
+        let sha = compress_file_hashed(&src, &sidecar, 3).expect("compress");
+        assert_eq!(sha, sha256_file(&src).unwrap());
+        let out = tmp.path().join("out.ext4");
+        place_rootfs_sidecar(&sidecar, &out, &sha)
+            .expect("the sidecar decodes to the hashed bytes");
+    }
+
+    /// The single-pass sidecar still honours content addressing: a pack whose
+    /// sidecar already sits next to it keeps that file, and no temporary
+    /// file is left behind either way.
+    #[test]
+    fn pack_keeps_an_existing_sidecar_and_leaves_no_partial() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("vmstate"), b"vmstate-bytes").unwrap();
+        std::fs::write(src.join("memory.bin"), vec![0u8; 4096]).unwrap();
+        let rootfs = src.join("rootfs.ext4");
+        std::fs::write(&rootfs, vec![0x11u8; 8192]).unwrap();
+        std::fs::write(
+            src.join("snapshot.json"),
+            format!(
+                r#"{{"vmstate":"x","memory":"y","rootfs":"{}","volumes":[]}}"#,
+                rootfs.display()
+            ),
+        )
+        .unwrap();
+        let out_dir = tmp.path().join("out");
+        std::fs::create_dir(&out_dir).unwrap();
+        let sidecar = out_dir.join(rootfs_sidecar_name(&sha256_file(&rootfs).unwrap()));
+
+        let m = pack("t/a", None, None, &src, &out_dir.join("a.tar.zst"), 3).expect("first pack");
+        assert!(sidecar.exists());
+        assert_eq!(m.rootfs.unwrap().sha256, sha256_file(&rootfs).unwrap());
+        std::fs::write(&sidecar, b"already-published").unwrap();
+        pack("t/b", None, None, &src, &out_dir.join("b.tar.zst"), 3).expect("second pack");
+        assert_eq!(
+            std::fs::read(&sidecar).unwrap(),
+            b"already-published",
+            "an existing content-addressed sidecar is kept, never rewritten"
+        );
+        let mut names: Vec<String> = std::fs::read_dir(&out_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        let mut want = vec![
+            "a.tar.zst".to_string(),
+            "b.tar.zst".to_string(),
+            sidecar.file_name().unwrap().to_string_lossy().into_owned(),
+        ];
+        want.sort();
+        assert_eq!(names, want, "only the packs and the one sidecar");
+    }
+
     // Path-traversal rejection is intentionally not unit-tested here:
     // the `tar` crate's `Builder::append_data()` refuses to *write* an
     // entry with `..` segments, so we can't craft a malicious archive
@@ -1742,7 +1863,7 @@ mod tests {
 
         // Compress to sidecar
         let sidecar = dir.join("sparse.sidecar");
-        compress_file(&sparse_src, &sidecar, 3).expect("compress");
+        compress_file_hashed(&sparse_src, &sidecar, 3).expect("compress");
 
         // Compute expected SHA-256 of the original sparse file
         let expected_sha = sha256_file(&sparse_src).expect("sha256 original");

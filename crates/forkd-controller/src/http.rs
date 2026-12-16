@@ -1954,7 +1954,7 @@ async fn branch_sandbox(
     type LiveWorkerSlot = Option<LiveBranchWorker>;
     #[cfg(not(target_os = "linux"))]
     type LiveWorkerSlot = Option<()>;
-    let task_result = tokio::task::spawn_blocking(
+    let blocking = tokio::task::spawn_blocking(
         move || -> (
             VmNetnsGuard,
             anyhow::Result<forkd_vmm::Snapshot>,
@@ -2224,41 +2224,54 @@ async fn branch_sandbox(
             })();
             (vm, snap_result, pause_ms, diff_metrics, live_worker_out)
         },
-    )
-    .await;
+    );
 
-    let (vm_guard, snap_or_err, pause_ms, diff_metrics, live_worker) = match task_result {
-        Ok(t) => t,
-        Err(e) => {
+    // Finish in a detached task: a client that hangs up mid-BRANCH (an
+    // 8 GiB guest's memory.bin outlived a 30 s caller timeout on dev sea2,
+    // 2026-12-16) drops this handler, and the VM must still go back into
+    // live_vms. Awaited inline, the cancelled handler stranded it, and the
+    // abandoned task's guard then killed the source sandbox. The task hands
+    // the slot back, so the tag stays reserved until the VM is back.
+    let finish_state = s.clone();
+    let finish_id = id.clone();
+    let new_chain_head = snap_dir.join("memory.bin");
+    let finish = tokio::spawn(async move {
+        let slot = _slot;
+        let (vm_guard, snap_or_err, pause_ms, diff_metrics, live_worker) = match blocking.await {
+            Ok(t) => t,
             // Blocking task panicked; the guard's Drop already ran during
             // the panic unwind, killing firecracker and releasing the netns
             // index. No further cleanup needed.
-            return server_error(&format!("blocking task panicked: {e}"));
-        }
-    };
-
-    // Re-insert the source sandbox into live_vms. If a DELETE happened during
-    // the branching window, the entry is gone from the registry; dropping the
-    // guard kills firecracker and releases the netns index (review #282 r3).
-    let mut new_branch_count: Option<u32> = None;
-    if s.registry.get_sandbox(&id).is_some() {
-        s.live_vms.lock().insert(id.clone(), vm_guard.into_vm());
-        // Phase 1d: record this BRANCH's memory.bin as the chain head
-        // for the next diff BRANCH. Both Full and Diff modes clear the
-        // dirty bitmap, so EITHER mode's output is the correct base for
-        // the next diff regardless of which mode produced it.
-        let new_chain_head = snap_dir.join("memory.bin");
-        match s.registry.mark_branched(&id, new_chain_head) {
-            Ok(count) => new_branch_count = count,
-            Err(e) => {
-                tracing::warn!(sandbox = %id, error = %e, "failed to persist last_branch_memory_path");
+            Err(e) => return Err(format!("blocking task panicked: {e}")),
+        };
+        // Re-insert the source sandbox into live_vms. If a DELETE happened during
+        // the branching window, the entry is gone from the registry; dropping the
+        // guard kills firecracker and releases the netns index (review #282 r3).
+        let mut new_branch_count: Option<u32> = None;
+        if finish_state.registry.get_sandbox(&finish_id).is_some() {
+            finish_state.live_vms.lock().insert(finish_id.clone(), vm_guard.into_vm());
+            // Phase 1d: record this BRANCH's memory.bin as the chain head
+            // for the next diff BRANCH. Both Full and Diff modes clear the
+            // dirty bitmap, so EITHER mode's output is the correct base for
+            // the next diff regardless of which mode produced it.
+            match finish_state.registry.mark_branched(&finish_id, new_chain_head) {
+                Ok(count) => new_branch_count = count,
+                Err(e) => {
+                    tracing::warn!(sandbox = %finish_id, error = %e, "failed to persist last_branch_memory_path");
+                }
             }
+        } else {
+            // DELETE happened during BRANCH: guard's Drop kills firecracker
+            // and releases the netns index (review #282 r3).
+            drop(vm_guard);
         }
-    } else {
-        // DELETE happened during BRANCH: guard's Drop kills firecracker
-        // and releases the netns index (review #282 r3).
-        drop(vm_guard);
-    }
+        Ok((snap_or_err, pause_ms, diff_metrics, live_worker, new_branch_count, slot))
+    });
+    let (snap_or_err, pause_ms, diff_metrics, live_worker, new_branch_count, _slot) = match finish.await {
+        Ok(Ok(t)) => t,
+        Ok(Err(msg)) => return server_error(&msg),
+        Err(e) => return server_error(&format!("branch task failed: {e}")),
+    };
 
     let mut snap = match snap_or_err {
         Ok(s) => s,

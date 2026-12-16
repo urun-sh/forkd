@@ -1,0 +1,183 @@
+From ccc7da8c3bf9e38e743a2ace21aab4e105e18635 Mon Sep 17 00:00:00 2001
+From: "urun-sandbox[bot]" <urun-sandbox[bot]@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 21:45:18 +0000
+Subject: [PATCH 1/2] ci(guest-kernel): build the guest kernel twice and
+ require identical bytes
+
+Reusable workflow: two builds of scripts/build-guest-kernel.sh in the jammy container, different work dirs; fails unless byte-identical; uploads the vmlinux + its sha256 line as the guest-kernel artifact. Runs on pull requests that touch the recipe.
+---
+ .github/workflows/guest-kernel.yml | 97 ++++++++++++++++++++++++++++++
+ 1 file changed, 97 insertions(+)
+ create mode 100644 .github/workflows/guest-kernel.yml
+
+diff --git a/.github/workflows/guest-kernel.yml b/.github/workflows/guest-kernel.yml
+new file mode 100644
+index 0000000..0f01159
+--- /dev/null
++++ b/.github/workflows/guest-kernel.yml
+@@ -0,0 +1,97 @@
++name: guest-kernel
++
++# Builds the cpu-sbx guest kernel (scripts/build-guest-kernel.sh with
++# scripts/guest-kernel-desktop.config) twice, in two jobs with different work
++# dirs, and fails unless the two vmlinux files are byte-identical. The checked
++# file is uploaded as the `guest-kernel` artifact: the vmlinux plus a
++# SHA256SUMS-format line.
++#
++# release.yml calls this on every v* tag and attaches the vmlinux to the
++# Release. Nodes pin the asset by sha256 (skypilot-controller
++# runner/bootstrap.py _FORKD_KERNEL_SHA256), so the bytes must not depend on
++# when or where the build ran: a pull request that touches the recipe runs this
++# too, and the sha it prints is the sha the next tag publishes.
++on:
++  pull_request:
++    branches: [main, dev]
++    paths:
++      - scripts/build-guest-kernel.sh
++      - scripts/guest-kernel-desktop.config
++      - .github/workflows/guest-kernel.yml
++      - .github/workflows/release.yml
++  workflow_call:
++  workflow_dispatch:
++
++permissions:
++  contents: read
++
++env:
++  # Tracks build-guest-kernel.sh's default KERNEL_BRANCH; the build step
++  # refuses a vmlinux whose version string says otherwise.
++  ASSET: vmlinux-6.1.141-desktop-x86_64
++  KERNEL_VERSION: 6.1.141
++
++jobs:
++  build:
++    name: build vmlinux (${{ matrix.copy }})
++    runs-on: ubuntu-latest
++    # Same jammy container as the release binaries: the compiler version is
++    # part of the bytes (CONFIG_CC_VERSION_TEXT, /proc/version).
++    container:
++      image: ubuntu:22.04
++    strategy:
++      matrix:
++        copy: [a, b]
++    env:
++      DEBIAN_FRONTEND: noninteractive
++    steps:
++      - uses: actions/checkout@v7
++
++      - name: Install build deps (jammy container)
++        run: |
++          apt-get update
++          apt-get install -y --no-install-recommends \
++            build-essential bc bison flex libelf-dev libssl-dev cpio git curl ca-certificates sudo
++
++      - name: build-guest-kernel.sh
++        run: |
++          WORK_DIR="/var/tmp/forkd-kbuild-${{ matrix.copy }}" OUT_PATH="$PWD/dist/${ASSET}" \
++            bash scripts/build-guest-kernel.sh
++          strings "dist/${ASSET}" | grep -m1 "^Linux version ${KERNEL_VERSION}[ +]" \
++            || { echo "::error::dist/${ASSET} is not Linux ${KERNEL_VERSION}"; exit 1; }
++          cd dist && sha256sum "${ASSET}" | tee "${ASSET}.sha256"
++
++      - uses: actions/upload-artifact@v7
++        with:
++          name: guest-kernel-${{ matrix.copy }}
++          path: dist/
++          retention-days: 7
++
++  reproducible:
++    name: vmlinux is reproducible
++    runs-on: ubuntu-latest
++    needs: [build]
++    steps:
++      - uses: actions/download-artifact@v8
++        with:
++          name: guest-kernel-a
++          path: a
++      - uses: actions/download-artifact@v8
++        with:
++          name: guest-kernel-b
++          path: b
++
++      - name: Compare the two builds
++        run: |
++          cat a/"${ASSET}.sha256" b/"${ASSET}.sha256"
++          if ! cmp a/"${ASSET}" b/"${ASSET}"; then
++            echo "::error::two builds of the same recipe differ; a node sha256 pin would break on the next tag"
++            exit 1
++          fi
++          echo "::notice::${ASSET} sha256 $(cut -d' ' -f1 a/"${ASSET}.sha256") ($(stat -c %s a/"${ASSET}") bytes)"
++
++      - uses: actions/upload-artifact@v7
++        with:
++          name: guest-kernel
++          path: a/
++          retention-days: 90
+-- 
+2.39.5
+
+
+From b3cce643c04cb08de95990f0fa5ed5277538b5bd Mon Sep 17 00:00:00 2001
+From: "urun-sandbox[bot]" <urun-sandbox[bot]@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 21:45:18 +0000
+Subject: [PATCH 2/2] ci(release): attach the guest kernel to every v* release
+
+release.yml calls guest-kernel.yml and attaches vmlinux-6.1.141-desktop-x86_64, with its line in SHA256SUMS.
+---
+ .github/workflows/release.yml | 16 +++++++++++++++-
+ 1 file changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/.github/workflows/release.yml b/.github/workflows/release.yml
+index d815b01..2cdb598 100644
+--- a/.github/workflows/release.yml
++++ b/.github/workflows/release.yml
+@@ -36,9 +36,16 @@ permissions:
+   actions: write    # dispatch the publish-pypi workflow at the end
+ 
+ jobs:
++  # The cpu-sbx guest kernel (scripts/build-guest-kernel.sh + the desktop
++  # fragment), built twice and checked byte-identical; attached below as
++  # vmlinux-6.1.141-desktop-x86_64 with its line in SHA256SUMS.
++  guest-kernel:
++    uses: ./.github/workflows/guest-kernel.yml
++
+   binaries:
+     name: build binaries (x86_64-linux)
+     runs-on: ubuntu-latest
++    needs: [guest-kernel]
+     # BUILD AGAINST THE OLDEST SUPPORTED GLIBC (jammy = 2.35): the sandbox
+     # host VMs run Ubuntu 22.04, and a binary linked against ubuntu-latest's
+     # glibc (2.39) dies on the host with `GLIBC_2.38 not found` (live
+@@ -62,6 +69,11 @@ jobs:
+       - name: cargo build --release --workspace
+         run: cargo build --release --workspace
+ 
++      - uses: actions/download-artifact@v8
++        with:
++          name: guest-kernel
++          path: guest-kernel
++
+       - name: Stage release artifacts
+         run: |
+           mkdir -p dist
+@@ -71,7 +83,8 @@ jobs:
+           tar czf "../forkd-${GITHUB_REF_NAME}-x86_64-linux.tar.gz" \
+               forkd forkd-controller
+           cd ..
+-          sha256sum forkd-*.tar.gz > SHA256SUMS
++          cp guest-kernel/vmlinux-*-x86_64 .
++          sha256sum forkd-*.tar.gz vmlinux-*-x86_64 > SHA256SUMS
+ 
+       - name: Create / update GitHub Release
+         uses: softprops/action-gh-release@v3
+@@ -83,6 +96,7 @@ jobs:
+           token: ${{ secrets.RELEASE_PAT || secrets.GITHUB_TOKEN }}
+           files: |
+             forkd-*.tar.gz
++            vmlinux-*-x86_64
+             SHA256SUMS
+           generate_release_notes: true
+           # Don't auto-mark as a "latest release" for pre-1.0 unless
+-- 
+2.39.5
+

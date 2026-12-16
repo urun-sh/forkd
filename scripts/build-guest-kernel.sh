@@ -74,7 +74,7 @@ WORK_DIR="${WORK_DIR:-/tmp/forkd-kernel-build}"
 # pcie.config/ci.config. Only config files are read from this ref; it does
 # not change the runtime Firecracker pin.
 FC_VERSION="${FC_VERSION:-v1.13.0}"
-OUT_PATH="${OUT_PATH:-/var/lib/forkd/kernels/vmlinux}"
+OUT_PATH="${OUT_PATH-/var/lib/forkd/kernels/vmlinux}"   # OUT_PATH= (empty) builds without installing
 ARCH="${ARCH:-x86_64}"
 
 # v6.6 -> 6.6; microvm-kernel-6.1.141-8.249.amzn2023 -> 6.1.141

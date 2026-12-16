@@ -22,6 +22,9 @@ classifiers = [
 ]
 dependencies = [
     "mcp>=1.2,<2",
+    # mcp 1.2.0 (the floor of mcp>=1.2) imports pydantic._internal._typing_extra.eval_type_backport,
+    # which pydantic 2.14.0 removed. Remove this cap once the floor moves past mcp 1.2.x.
+    "pydantic<2.14",
     "httpx>=0.27",
 ]
 

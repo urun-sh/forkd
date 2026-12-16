@@ -28,14 +28,22 @@
 # Usage
 # -----
 #
-#   # Default: Linux 6.1 LTS, install to /var/lib/forkd/kernels/vmlinux
+#   # Default: Linux 6.1.141 (the pinned guest kernel, Amazon microvm tree) plus
+#   # the desktop options in scripts/guest-kernel-desktop.config, installed to
+#   # /var/lib/forkd/kernels/vmlinux
 #   sudo ./scripts/build-guest-kernel.sh
 #
 #   # Override target version / work dir / install path:
-#   KERNEL_BRANCH=v6.6 \
+#   KERNEL_REPO=https://github.com/gregkh/linux.git KERNEL_BRANCH=v6.6 \
 #   WORK_DIR=/tmp/my-kbuild \
 #   OUT_PATH=/tmp/vmlinux \
 #     ./scripts/build-guest-kernel.sh
+#
+#   # Resolve + verify the config only (seconds, no compile):
+#   CONFIG_ONLY=1 OUT_PATH= ./scripts/build-guest-kernel.sh
+#
+#   # Stock Firecracker reference config, no extra options:
+#   KERNEL_FRAGMENT= ./scripts/build-guest-kernel.sh
 #
 # Requires
 # --------
@@ -51,20 +59,42 @@
 
 set -euo pipefail
 
-KERNEL_BRANCH="${KERNEL_BRANCH:-v6.1}"
+# Firecracker's CI vmlinux is built from Amazon's microvm kernel tree (it carries
+# CONFIG_SYSGENID / AMAZON_DRIVER_UPDATES, which mainline lacks), so the default
+# source is that tag, not gregkh/linux. Mainline works too: KERNEL_REPO=
+# https://github.com/gregkh/linux.git KERNEL_BRANCH=v6.1.141.
+KERNEL_REPO="${KERNEL_REPO:-https://github.com/amazonlinux/linux.git}"
+KERNEL_BRANCH="${KERNEL_BRANCH:-microvm-kernel-6.1.141-8.249.amzn2023}"
+KERNEL_FRAGMENT="${KERNEL_FRAGMENT-$(dirname "${BASH_SOURCE[0]}")/guest-kernel-desktop.config}"
+CONFIG_ONLY="${CONFIG_ONLY:-}"
 WORK_DIR="${WORK_DIR:-/tmp/forkd-kernel-build}"
-FC_VERSION="${FC_VERSION:-v1.12.0}"
+# Reference-config ref. v1.13.0, not the v1.12.0 runtime pin: the shipped
+# vmlinux-6.1.141 is Firecracker's v1.13 CI artifact (install-guest-kernel.sh),
+# which is the reference config + pcie.config + ci.config; v1.12.0 has no
+# pcie.config/ci.config. Only config files are read from this ref; it does
+# not change the runtime Firecracker pin.
+FC_VERSION="${FC_VERSION:-v1.13.0}"
 OUT_PATH="${OUT_PATH:-/var/lib/forkd/kernels/vmlinux}"
 ARCH="${ARCH:-x86_64}"
 
+# v6.6 -> 6.6; microvm-kernel-6.1.141-8.249.amzn2023 -> 6.1.141
 VERSION_NUMBER="${KERNEL_BRANCH#v}"
-SRC_DIR="${WORK_DIR}/linux-${VERSION_NUMBER}"
-CONFIG_URL="https://raw.githubusercontent.com/firecracker-microvm/firecracker/${FC_VERSION}/resources/guest_configs/microvm-kernel-ci-${ARCH}-${VERSION_NUMBER}.config"
+VERSION_NUMBER="${VERSION_NUMBER#microvm-kernel-}"
+VERSION_NUMBER="${VERSION_NUMBER%%-*}"
+SRC_DIR="${WORK_DIR}/linux-${KERNEL_BRANCH#v}"
+# FC publishes one reference config per major.minor (…-6.1.config), not per
+# patch release: v6.1.141 -> 6.1.
+FC_CONFIG_VERSION="$VERSION_NUMBER"
+[[ "$VERSION_NUMBER" == *.*.* ]] && FC_CONFIG_VERSION="${VERSION_NUMBER%.*}"
+FC_CONFIG_BASE="https://raw.githubusercontent.com/firecracker-microvm/firecracker/${FC_VERSION}/resources/guest_configs"
+CONFIG_URL="${FC_CONFIG_BASE}/microvm-kernel-ci-${ARCH}-${FC_CONFIG_VERSION}.config"
+[ -z "$KERNEL_FRAGMENT" ] || KERNEL_FRAGMENT="$(realpath "$KERNEL_FRAGMENT")"
 
 echo "==> forkd guest-kernel build"
 echo "    kernel:      ${KERNEL_BRANCH}"
 echo "    arch:        ${ARCH}"
 echo "    fc config:   ${FC_VERSION}"
+echo "    fragment:    ${KERNEL_FRAGMENT:-<none>}"
 echo "    work dir:    ${WORK_DIR}"
 echo "    install to:  ${OUT_PATH}"
 
@@ -93,7 +123,7 @@ mkdir -p "$WORK_DIR"
 if [ ! -d "$SRC_DIR" ]; then
     echo "==> cloning ${KERNEL_BRANCH} (shallow, ~5 min)"
     git clone --depth 1 --branch "$KERNEL_BRANCH" \
-        https://github.com/gregkh/linux.git "$SRC_DIR"
+        "$KERNEL_REPO" "$SRC_DIR"
 fi
 
 cd "$SRC_DIR"
@@ -114,8 +144,35 @@ for opt in CONFIG_HW_RANDOM_VIRTIO CONFIG_RANDOM_TRUST_CPU CONFIG_VMGENID; do
     fi
 done
 
+# FC's CI vmlinux = reference config + pcie.config + ci.config (PCI, IKCONFIG,
+# i8042 for ctrl-alt-del); then our desktop delta.
+frags=()
+for f in pcie.config ci.config; do
+    curl -sSL --fail -o "$WORK_DIR/fc-$f" "${FC_CONFIG_BASE}/$f" || {
+        echo "ERROR: failed to download ${FC_CONFIG_BASE}/$f" >&2
+        exit 2
+    }
+    frags+=("$WORK_DIR/fc-$f")
+done
+[ -z "$KERNEL_FRAGMENT" ] || { echo "==> applying ${KERNEL_FRAGMENT}"; frags+=("$KERNEL_FRAGMENT"); }
+KCONFIG_CONFIG=.config scripts/kconfig/merge_config.sh -m .config "${frags[@]}" >/dev/null
+
 echo "==> reconciling config"
 make olddefconfig >/dev/null
+
+# olddefconfig silently drops an option whose dependencies are unmet, so check
+# the RESOLVED config: every fragment line and every entropy option must be =y.
+missing=0
+for name in CONFIG_HW_RANDOM_VIRTIO CONFIG_RANDOM_TRUST_CPU CONFIG_VMGENID \
+            $( [ -z "$KERNEL_FRAGMENT" ] || sed -n 's/^\(CONFIG_[A-Z0-9_]*\)=y$/\1/p' "$KERNEL_FRAGMENT" ); do
+    grep -qx "${name}=y" .config || { echo "ERROR: ${name}=y did not survive olddefconfig" >&2; missing=1; }
+done
+[ "$missing" -eq 0 ] || exit 1
+
+if [ -n "$CONFIG_ONLY" ]; then
+    echo "==> CONFIG_ONLY: resolved config at ${SRC_DIR}/.config"
+    exit 0
+fi
 
 echo "==> building vmlinux on $(nproc) cores"
 time make vmlinux -j"$(nproc)" 2>&1 | tail -3

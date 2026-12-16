@@ -1563,7 +1563,8 @@ mod tests {
         let sha = compress_file_hashed(&src, &sidecar, 3).expect("compress");
         assert_eq!(sha, sha256_file(&src).unwrap());
         let out = tmp.path().join("out.ext4");
-        place_rootfs_sidecar(&sidecar, &out, &sha).expect("the sidecar decodes to the hashed bytes");
+        place_rootfs_sidecar(&sidecar, &out, &sha)
+            .expect("the sidecar decodes to the hashed bytes");
     }
 
     /// The single-pass sidecar still honours content addressing: a pack whose

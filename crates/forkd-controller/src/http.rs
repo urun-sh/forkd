@@ -3775,6 +3775,82 @@ mod tests {
         );
     }
 
+    /// A BRANCH whose client hangs up mid-snapshot must leave the sandbox
+    /// alive and registered. Dev sea2 2026-12-16: an 8 GiB guest's branch
+    /// outlived the caller's 30 s timeout; the cancelled handler never put
+    /// the VM back, and the abandoned task's guard killed it, so the pause
+    /// destroyed the sandbox (every later call: 404 "sandbox not found").
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn branch_survives_its_client_hanging_up() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        let state = test_state();
+        write_base_snapshot(&state, "py-base");
+        let sandbox_id = register_fake_sandbox(&state, "py-base");
+
+        // A stand-in firecracker: answers the adopt probe at once, then
+        // takes 1.5 s to refuse the pause, so the branch is still running
+        // when its client gives up.
+        let dir = tempfile::TempDir::new().unwrap();
+        let sock = dir.path().join("fc.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut conn) = conn else { return };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match conn.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let (status, body) = if buf.starts_with(b"GET /vm/config") {
+                    ("200 OK", "{}")
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    ("400 Bad Request", r#"{"fault_message":"fake firecracker"}"#)
+                };
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let mut guest = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        let vm = forkd_vmm::Vm::adopt(guest.id(), sock, dir.path().join("console"), None, None)
+            .expect("adopt the stand-in VM");
+        state.live_vms.lock().insert(sandbox_id.clone(), vm);
+
+        let app = router(state.clone());
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/v1/sandboxes/{sandbox_id}/branch"))
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::json!({ "tag": "ckpt-hangup" }).to_string()))
+            .unwrap();
+        let hung_up =
+            tokio::time::timeout(std::time::Duration::from_millis(300), app.oneshot(req)).await;
+        assert!(hung_up.is_err(), "the branch must still be running when the client hangs up");
+
+        // Let the abandoned branch finish (the pause refusal lands at ~1.5 s).
+        tokio::time::sleep(std::time::Duration::from_millis(3000)).await;
+        assert!(
+            state.live_vms.lock().contains_key(&sandbox_id),
+            "the sandbox's VM must be back in live_vms after the abandoned branch"
+        );
+        assert!(
+            guest.try_wait().unwrap().is_none(),
+            "the sandbox's VM process must still be running"
+        );
+        state.live_vms.lock().remove(&sandbox_id);
+        let _ = guest.kill();
+        let _ = guest.wait();
+    }
+
     #[tokio::test]
     async fn branch_parent_tag_with_full_mode_returns_400() {
         // parent_tag requires diff mode. Setting it with the default

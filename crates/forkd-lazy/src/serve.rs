@@ -41,6 +41,9 @@ const PREFETCH_THREADS: usize = 16;
 /// Threads hydrating the rest once prefetch is done. Low, so demand faults
 /// keep most of the node's bandwidth.
 const HYDRATE_THREADS: usize = 4;
+/// Threads fetching what is left of a template before a pause of one of its
+/// children: the pause copies the template's files and waits on this.
+const BRANCH_THREADS: usize = 16;
 /// Attempts per chunk read before the read fails with EIO.
 const FETCH_ATTEMPTS: u32 = 4;
 
@@ -361,6 +364,10 @@ pub struct LazyTag {
     trace: Mutex<Vec<(Kind, u32)>>,
     clones: Mutex<HashMap<String, Arc<ChildDisk>>>,
     complete: AtomicBool,
+    /// Set once the registry dropped this tag: stop fetching, never switch.
+    retired: AtomicBool,
+    /// Held while switching to plain files, and by [`LazyTag::retire`].
+    switch: Mutex<()>,
     registered: Instant,
     /// Run once every chunk is cached (switch the tag to plain files).
     on_complete: Mutex<Option<CompletionHook>>,
@@ -409,6 +416,8 @@ impl LazyTag {
             trace: Mutex::new(Vec::new()),
             clones: Mutex::new(HashMap::new()),
             complete: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
+            switch: Mutex::new(()),
             registered: Instant::now(),
             on_complete: Mutex::new(None),
         }))
@@ -593,6 +602,56 @@ impl LazyTag {
         c.delta.sync_data()
     }
 
+    /// Copy a child's disk to a new file `dst` for a pause: the cached
+    /// base, cloned, with the child's written blocks laid over it. Reads
+    /// only local files, so it refuses while any base chunk is still in the
+    /// store (run [`LazyTag::hydrate_now`] first, before the pause).
+    pub fn copy_clone_to(&self, c: &ChildDisk, dst: &Path) -> Result<()> {
+        let base = self.rootfs.as_ref().context("lazy tag has no rootfs")?;
+        let missing = base.missing.load(Ordering::Acquire);
+        if missing > 0 {
+            bail!(
+                "lazy tag {}: {missing} rootfs chunks are not on the node yet",
+                self.name
+            );
+        }
+        let out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dst)
+            .with_context(|| format!("create {}", dst.display()))?;
+        clone_file(&base.cache, &out).with_context(|| {
+            format!("clone {} into {}", base.cache_path.display(), dst.display())
+        })?;
+        out.set_len(c.size)?;
+        let bits = c.written.lock().unwrap().clone();
+        let blocks = c.size.div_ceil(CLONE_BLOCK);
+        let mut buf = Vec::new();
+        let mut b = 0;
+        while b < blocks {
+            if bits[(b / 64) as usize] == 0 {
+                b = (b / 64 + 1) * 64;
+                continue;
+            }
+            if !ChildDisk::is_written(&bits, b) {
+                b += 1;
+                continue;
+            }
+            // One run of written blocks, at most 1 MiB per write.
+            let mut e = b + 1;
+            while e < blocks && e - b < 256 && ChildDisk::is_written(&bits, e) {
+                e += 1;
+            }
+            let (start, end) = (b * CLONE_BLOCK, (e * CLONE_BLOCK).min(c.size));
+            buf.resize((end - start) as usize, 0);
+            c.delta.read_exact_at(&mut buf, start)?;
+            out.write_all_at(&buf, start)?;
+            b = e;
+        }
+        out.sync_all()?;
+        Ok(())
+    }
+
     /// `SEEK_DATA` / `SEEK_HOLE` at chunk granularity: a chunk is data when
     /// the template stores it or (for a child's disk) the child wrote into
     /// it. Lets a sparse-aware copy of a child's disk (a pause) skip the
@@ -673,26 +732,13 @@ impl LazyTag {
             ms = t0.elapsed().as_millis() as u64,
             "lazy prefetch done"
         );
-        let mut all = Vec::new();
-        for s in self.sources() {
-            all.extend(
-                (0..s.chunks())
-                    .filter(|&i| !s.is_present(i))
-                    .map(|i| (s.kind, i)),
-            );
+        let missing = self.hydrate(HYDRATE_THREADS);
+        if self.is_retired() {
+            tracing::info!(tag = %self.name, "lazy tag dropped by the registry; stopped filling");
+            return;
         }
-        // Rounds, because a chunk whose fetch failed goes back to ABSENT.
-        for round in 0..3 {
-            self.run_pool(&all, Why::Hydrate, HYDRATE_THREADS);
-            all.retain(|&(k, i)| !self.source(k).unwrap().is_present(i));
-            if all.is_empty() {
-                break;
-            }
-            tracing::warn!(tag = %self.name, round, missing = all.len(), "lazy hydration left chunks missing; retrying");
-            std::thread::sleep(Duration::from_secs(5));
-        }
-        if !all.is_empty() {
-            tracing::error!(tag = %self.name, missing = all.len(), "lazy hydration gave up; the tag keeps serving on demand");
+        if missing > 0 {
+            tracing::error!(tag = %self.name, missing, "lazy hydration gave up; the tag keeps serving on demand");
             return;
         }
         for s in self.sources() {
@@ -700,6 +746,13 @@ impl LazyTag {
                 tracing::error!(tag = %self.name, error = %e, "fsync lazy cache; not switching to local");
                 return;
             }
+        }
+        // Under the switch lock, so a retire either waits for this switch
+        // to finish or stops it from starting.
+        let _switch = self.switch.lock().unwrap();
+        if self.is_retired() {
+            tracing::info!(tag = %self.name, "lazy tag dropped by the registry; not switching");
+            return;
         }
         self.complete.store(true, Ordering::Release);
         tracing::info!(
@@ -713,11 +766,75 @@ impl LazyTag {
         }
     }
 
+    /// Fetch every chunk not on the node yet, in up to three rounds (a
+    /// failed fetch puts its chunk back to absent). Returns how many are
+    /// still missing.
+    fn hydrate(&self, threads: usize) -> usize {
+        let mut all = Vec::new();
+        for s in self.sources() {
+            all.extend(
+                (0..s.chunks())
+                    .filter(|&i| !s.is_present(i))
+                    .map(|i| (s.kind, i)),
+            );
+        }
+        for round in 0..3 {
+            self.run_pool(&all, Why::Hydrate, threads);
+            all.retain(|&(k, i)| !self.source(k).unwrap().is_present(i));
+            if all.is_empty() || self.is_retired() {
+                break;
+            }
+            tracing::warn!(tag = %self.name, round, missing = all.len(), "lazy hydration left chunks missing; retrying");
+            std::thread::sleep(Duration::from_secs(5));
+        }
+        all.len()
+    }
+
+    /// Fetch every chunk still in the store now, with more threads than
+    /// the background fill, and wait for them. A pause of a child copies
+    /// the template's files; this runs first, while the guest still runs,
+    /// so the copy never waits on the store with the guest paused.
+    pub fn hydrate_now(&self) -> Result<()> {
+        let t0 = Instant::now();
+        let missing = self.hydrate(BRANCH_THREADS);
+        if self.is_retired() {
+            bail!("lazy tag {} was dropped while fetching", self.name);
+        }
+        if missing > 0 {
+            bail!(
+                "lazy tag {}: {missing} chunks still not on the node after retries",
+                self.name
+            );
+        }
+        tracing::info!(
+            tag = %self.name,
+            ms = t0.elapsed().as_millis() as u64,
+            "lazy template on the node for a pause"
+        );
+        Ok(())
+    }
+
+    /// The registry dropped this tag (a DELETE, or a new registration of
+    /// the same name). Stops fetching and the switch to plain files; waits
+    /// for a switch already running, so once this returns the tag touches
+    /// no file a later registration of the same name owns.
+    pub fn retire(&self) {
+        let _switch = self.switch.lock().unwrap();
+        self.retired.store(true, Ordering::Release);
+    }
+
+    fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
+    }
+
     fn run_pool(&self, list: &[(Kind, usize)], why: Why, threads: usize) {
         let next = AtomicUsize::new(0);
         std::thread::scope(|s| {
             for _ in 0..threads {
                 s.spawn(|| loop {
+                    if self.is_retired() {
+                        return;
+                    }
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(&(kind, idx)) = list.get(i) else {
                         return;
@@ -747,6 +864,14 @@ struct Served {
     tag: Arc<LazyTag>,
     objects: Arc<HttpObjects>,
     _mount: fuser::BackgroundSession,
+}
+
+impl Drop for Served {
+    /// Dropped from the registry: its fill must not finish into the files
+    /// of a later registration of the same tag.
+    fn drop(&mut self) {
+        self.tag.retire();
+    }
 }
 
 impl LazyRoot {
@@ -811,6 +936,51 @@ impl LazyRoot {
 
     pub fn trace(&self, tag: &str) -> Option<Prefetch> {
         self.tags.lock().unwrap().get(tag).map(|s| s.tag.trace())
+    }
+
+    fn served(&self, tag: &str) -> Option<Arc<LazyTag>> {
+        self.tags.lock().unwrap().get(tag).map(|s| s.tag.clone())
+    }
+
+    /// Before a pause of a child of `tag`, while the child still runs:
+    /// fetch every chunk of the template still in the store, and return the
+    /// local file holding its base memory. `None` when `tag` is not served
+    /// lazily by this daemon.
+    pub fn prepare_branch(&self, tag: &str) -> Option<Result<PathBuf>> {
+        let t = self.served(tag)?;
+        Some(t.hydrate_now().map(|()| t.memory.cache_path.clone()))
+    }
+
+    /// The pause copy of a child's disk whose `backing` links into a lazy
+    /// view's `clones/`: see [`LazyTag::copy_clone_to`]. `None` when the
+    /// backing is not a lazy child disk, so the caller copies it as usual.
+    pub fn copy_child_disk(&self, backing: &Path, dst: &Path) -> Option<Result<()>> {
+        let target = std::fs::read_link(backing).ok()?;
+        let root =
+            std::fs::canonicalize(&self.lazy_root).unwrap_or_else(|_| self.lazy_root.clone());
+        let rel = target
+            .strip_prefix(&root)
+            .or_else(|_| target.strip_prefix(&self.lazy_root))
+            .ok()?;
+        let parts: Vec<&str> = rel
+            .components()
+            .map(|c| c.as_os_str().to_str())
+            .collect::<Option<_>>()?;
+        let [tag, "mnt", "clones", name] = parts.as_slice() else {
+            return None;
+        };
+        let Some(t) = self.served(tag) else {
+            return Some(Err(anyhow::anyhow!(
+                "child disk {} belongs to lazy tag {tag}, which is no longer served",
+                target.display()
+            )));
+        };
+        let Some(c) = t.clone_get(name) else {
+            return Some(Err(anyhow::anyhow!(
+                "lazy tag {tag} has no child disk {name}"
+            )));
+        };
+        Some(t.copy_clone_to(&c, dst))
     }
 
     /// Serve `tag` from the store objects behind `urls` (object name →
@@ -1046,6 +1216,35 @@ fn detach(mnt: &Path) {
     unsafe {
         libc::umount2(c.as_ptr(), libc::MNT_DETACH);
     }
+}
+
+/// Make `dst` a copy of `src`: FICLONE where the filesystem shares extents
+/// (XFS, the node's scratch), else a byte copy.
+fn clone_file(src: &File, dst: &File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    const FICLONE: u64 = 0x4004_9409;
+    // SAFETY: ioctl(2) on two open fds; FICLONE takes the source fd.
+    let rc = unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE as _, src.as_raw_fd()) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let e = std::io::Error::last_os_error();
+    if !matches!(
+        e.raw_os_error(),
+        Some(libc::EINVAL | libc::EXDEV | libc::EOPNOTSUPP | libc::ENOTTY)
+    ) {
+        return Err(e);
+    }
+    let len = src.metadata()?.len();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut off = 0;
+    while off < len {
+        let n = buf.len().min((len - off) as usize);
+        src.read_exact_at(&mut buf[..n], off)?;
+        dst.write_all_at(&buf[..n], off)?;
+        off += n as u64;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

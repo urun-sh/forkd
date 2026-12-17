@@ -26,6 +26,7 @@
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -66,6 +67,12 @@ pub struct LazyFile {
     pub size: u64,
     /// One entry per chunk; `None` is an all-zero chunk, never stored.
     pub chunks: Vec<Option<ChunkRef>>,
+    /// sha256 of the file's uncompressed bytes: its content identity. The
+    /// chunk list only says where frames sit, so two files whose chunks
+    /// compress to the same lengths share it. Absent in manifests packed
+    /// before item 4314.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 impl LazyFile {
@@ -161,12 +168,20 @@ impl LazyManifest {
         v
     }
 
-    /// Identity of the rootfs bytes this manifest serves: sha256 over the
-    /// chunk size, the rootfs size and its chunk index. A rootfs delta names
-    /// its base by it. Re-tracing the prefetch list keeps it; repacking the
-    /// rootfs moves it. `None` for a template without a rootfs.
+    /// Identity of the rootfs bytes this manifest serves: the sha256 of the
+    /// uncompressed rootfs, recorded by [`pack_reader`]. A lazy child's
+    /// rootfs delta names its template by it, so a republished template with
+    /// other bytes never matches, whatever its chunk layout. `None` for a
+    /// template without a rootfs, or one packed before the hash was recorded.
     pub fn rootfs_digest(&self) -> Option<String> {
-        use sha2::{Digest, Sha256};
+        Some(self.rootfs.as_ref()?.sha256.as_ref()?.to_ascii_lowercase())
+    }
+
+    /// sha256 over the chunk size, the rootfs size and its chunk index: what
+    /// a v3 pack (`delta::RootfsBase::digest`) names its template by. It
+    /// follows the chunk layout, not the bytes, so it only checks v3 packs,
+    /// which record nothing stronger.
+    pub(crate) fn rootfs_layout_digest(&self) -> Option<String> {
         use std::fmt::Write as _;
         let r = self.rootfs.as_ref()?;
         let index = serde_json::to_vec(&(self.chunk_size, r.size, &r.chunks)).ok()?;
@@ -216,6 +231,7 @@ pub fn pack_reader(
         .unwrap_or(4)
         .min(16);
     let mut chunks = Vec::with_capacity(n);
+    let mut sha = Sha256::new();
     let mut offset = 0u64;
     let mut idx = 0usize;
     while idx < n {
@@ -230,14 +246,20 @@ pub fn pack_reader(
             .collect::<std::io::Result<_>>()
             .context("read input")?;
         let frames: Vec<Option<Vec<u8>>> = std::thread::scope(|s| {
+            // Hash the batch in order beside its compression.
+            let sha = &mut sha;
+            let batch = &batch;
+            let hashing = s.spawn(move || batch.iter().for_each(|buf| sha.update(buf)));
             let handles: Vec<_> = batch
                 .iter()
                 .map(|buf| s.spawn(move || compress_chunk(buf, level)))
                 .collect();
-            handles
+            let frames = handles
                 .into_iter()
                 .map(|h| h.join().expect("compress thread"))
-                .collect::<Result<_>>()
+                .collect::<Result<_>>();
+            hashing.join().expect("hash thread");
+            frames
         })?;
         for frame in frames {
             chunks.push(match frame {
@@ -262,6 +284,7 @@ pub fn pack_reader(
         object: object.to_string(),
         size,
         chunks,
+        sha256: Some(format!("{:x}", sha.finalize())),
     })
 }
 
@@ -389,6 +412,61 @@ mod tests {
             }
         }
         assert_eq!(back, data);
+        assert_eq!(
+            f.sha256.unwrap(),
+            format!("{:x}", Sha256::digest(&data)),
+            "the content hash covers every chunk, in order"
+        );
+    }
+
+    #[test]
+    fn rootfs_digest_moves_with_one_byte_of_the_rootfs_and_the_same_chunk_layout() {
+        // Noise does not compress, so zstd stores each chunk raw: a changed
+        // byte keeps every chunk's offset and length.
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let a: Vec<u8> = (0..2 * 65536)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+        let mut b = a.clone();
+        b[70_000] ^= 0x5A;
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = |name: &str, data: &[u8]| {
+            let src = dir.path().join(name);
+            std::fs::write(&src, data).unwrap();
+            let rootfs = pack_file(
+                &src,
+                &dir.path().join(format!("{name}.chunks")),
+                "r",
+                65536,
+                3,
+            )
+            .unwrap();
+            LazyManifest {
+                schema: SCHEMA,
+                tag: "tpl".into(),
+                chunk_size: 65536,
+                rootfs_target: None,
+                memory: rootfs.clone(),
+                rootfs: Some(rootfs),
+                prefetch: Prefetch::default(),
+            }
+        };
+        let (ma, mb) = (manifest("a", &a), manifest("b", &b));
+        assert_eq!(
+            serde_json::to_value(&ma.rootfs.as_ref().unwrap().chunks).unwrap(),
+            serde_json::to_value(&mb.rootfs.as_ref().unwrap().chunks).unwrap(),
+            "the same chunk layout"
+        );
+        assert_ne!(
+            ma.rootfs_digest(),
+            mb.rootfs_digest(),
+            "a republished template with one byte changed must not match"
+        );
     }
 
     #[test]
@@ -416,6 +494,7 @@ mod tests {
                 object: MEMORY_OBJECT.into(),
                 size: 8193,
                 chunks: vec![None, None],
+                sha256: None,
             },
             rootfs: None,
             prefetch: Prefetch::default(),

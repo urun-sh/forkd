@@ -1291,6 +1291,7 @@ async fn create_sandbox(
     let spawn_live_fork = req.live_fork;
     let spawn_hugepages = req.hugepages;
     let tag_for_work_dir = tag.clone();
+    let spawn_lazy_root = node_lazy_root(&s);
     // Shared-tap lease (review #281): for per_child_netns=false spawns,
     // claim the shared host tap INSIDE spawn_blocking so handler
     // cancellation cannot release it mid-restore. The claim is returned
@@ -1438,6 +1439,7 @@ async fn create_sandbox(
             // ~1 bit per page; negligible.
             enable_diff_snapshots: true,
             sync_guest_clocks: true,
+            lazy_root: spawn_lazy_root,
             // Under spawn bursts (warm-pool refill) the default 10s socket
             // wait can be too tight when prior-VM tap/netns teardown races
             // with new firecracker spawns. Give the daemon path a more
@@ -2411,14 +2413,6 @@ async fn branch_sandbox(
         let _ = std::fs::remove_dir_all(&snap_dir);
         return server_error(&format!("write snapshot.json: {e}"));
     }
-    // The template this branch's rootfs can ship as a delta against (the
-    // source's lazy tag, or the base the source tag was restored onto).
-    // Without it a pack ships the whole rootfs, so a failure only warns.
-    if let Some(base) = forkd_lazy::delta::base_of_source(&s.snapshot_root, &source_snapshot_tag) {
-        if let Err(e) = forkd_lazy::delta::write_base(&snap_dir, &base) {
-            tracing::warn!(tag = %tag, error = %e, "branch: recording the rootfs base failed");
-        }
-    }
 
     let (diff_ms, diff_physical_bytes, diff_logical_bytes) = match diff_metrics {
         Some((ms, phys, log)) => (Some(ms), Some(phys), Some(log)),
@@ -3137,6 +3131,18 @@ fn release_shared_tap_if_owner(s: &SharedState, sandbox_id: &str, is_shared_tap:
     }
 }
 
+/// The node's lazy template store, where a restore looks up the template
+/// a lazy child's snapshot was written over (item 4314).
+fn node_lazy_root(s: &SharedState) -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    return Some(s.lazy.lazy_root().to_path_buf());
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = s;
+        None
+    }
+}
+
 /// Spawn one sandbox from a snapshot tag and return the resulting
 /// `forkd_vmm::Vm` + the daemon-side metadata, without inserting into
 /// the live_vms / Registry. Workspace endpoints insert into those
@@ -3222,6 +3228,7 @@ fn spawn_one_for_workspace(
         memory_backend: forkd_vmm::MemoryBackend::File,
         enable_diff_snapshots: true,
         sync_guest_clocks: true,
+        lazy_root: node_lazy_root(s),
         socket_wait_timeout_secs: daemon_socket_wait_timeout_secs(),
     };
     let work_dir =

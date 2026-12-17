@@ -6,6 +6,31 @@ Versioning](https://semver.org/spec/v2.0.0.html) once it reaches
 
 ## Unreleased
 
+### A lazy template's child pauses with only the blocks it wrote
+
+A child of a lazily served template runs on a copy-on-write disk in the
+template's FUSE view. A branch (pause) wrote a full copy of that disk (the
+template's cached rootfs with the child's blocks over it), and `forkd pack`
+compressed the whole of it into the rootfs sidecar. Now the branch writes
+`<rootfs>.delta` (the child's written blocks, read from the view's local delta
+file) and `<rootfs>.delta.json` (the template's sha256), and the rootfs path is
+a symlink to the template's. `forkd lazy-pack` now records each file's sha256
+(`rootfs.sha256`) in the lazy manifest. `forkd pack` ships the delta in the tar
+body with no sidecar, as pack format 4; `forkd unpack`/`pull` place it where
+the vmstate's rootfs path is. A child restored from such a tag gets the disk a
+lazy create gives it, with the delta written over it. The template must be
+served lazily on the node first: the restore finds it in the node's own lazy
+store by that sha256, never by a path in the pack, and refuses by name when it
+is not there. `forkd lazy-pack` refuses such a snapshot or pack. Children of
+local templates, and of lazy templates packed before their manifest recorded
+a sha256, keep the full copy and sidecar; so does a lazy child whose delta
+sits on a file system with blocks over 4 KiB.
+
+This replaces v0.5.3-urun.10's `forkd pack --rootfs-delta` (pack format 3),
+which read the whole rootfs at pack time to diff it against the template: the
+flag is gone, branches no longer write `rootfs-base.json`, and `forkd unpack`
+still restores format 3 packs.
+
 ### `forkd pack --rootfs-zstd-level`
 
 The rootfs sidecar was always zstd -19, which suits a template packed once and

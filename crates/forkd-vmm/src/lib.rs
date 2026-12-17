@@ -12,6 +12,7 @@ pub mod cgroup;
 pub mod chain;
 pub mod memfd;
 pub mod paths;
+pub mod rootfs_delta;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -779,6 +780,11 @@ pub struct ForkOpts {
     /// that never starts. Callers that know their images contain
     /// forkd-agent (e.g. the daemon's spawn paths) set this to true.
     pub sync_guest_clocks: bool,
+    /// The node's lazy template store (`forkd_lazy::serve::LazyRoot`'s
+    /// root). A snapshot of a lazy template's child holds only the child's
+    /// writes; its template is looked up here, by content hash, and nowhere
+    /// else. `None`: such a snapshot does not restore.
+    pub lazy_root: Option<PathBuf>,
 }
 
 /// The historical hardcoded socket-wait budget, in seconds. Used as the
@@ -799,6 +805,7 @@ impl Default for ForkOpts {
             enable_diff_snapshots: false,
             socket_wait_timeout_secs: DEFAULT_SOCKET_WAIT_SECS,
             sync_guest_clocks: false,
+            lazy_root: None,
         }
     }
 }
@@ -1629,12 +1636,39 @@ fn repoint_rootfs(sock: &Path, path: &Path) -> Result<()> {
 /// resumed: it would run against the shared base, which is the corruption this
 /// exists to prevent. Any failure here propagates, and the caller drops the
 /// child (which kills its Firecracker) rather than run it unsafely.
+///
+/// `lazy_root` is the node's lazy template store ([`ForkOpts::lazy_root`]).
 fn load_paused_rebind_rootfs_and_resume(
     sock: &Path,
     load_body: &str,
     tag_rootfs: Option<&Path>,
     backing: &Path,
+    lazy_root: Option<&Path>,
 ) -> Result<bool> {
+    // A snapshot taken from a lazy template's child carries only that
+    // child's written blocks. Their base is the node's own copy of the
+    // template, found in the node's lazy store by content hash; the recorded
+    // rootfs path is pointed at it before Firecracker reopens that path, so
+    // a missing or different template fails here, by name, and no path a
+    // pack named is ever opened.
+    let delta = match tag_rootfs {
+        Some(src) => match rootfs_delta::RootfsDelta::beside(src)? {
+            Some(d) => {
+                let lazy_root = lazy_root.with_context(|| {
+                    format!(
+                        "{} is a lazy template child's snapshot, and this restore has no \
+                         lazy template store",
+                        src.display()
+                    )
+                })?;
+                let base = d.resolve_base(lazy_root)?;
+                rootfs_delta::link_to_base(src, &base)?;
+                Some((d, base))
+            }
+            None => None,
+        },
+        None => None,
+    };
     api_call(sock, "PUT", "/snapshot/load", load_body)
         .context("load child paused (resume_vm=false)")?;
     let (restored, read_only) =
@@ -1644,9 +1678,26 @@ fn load_paused_rebind_rootfs_and_resume(
         // packs) still restores a writable drive: clone the path the vmstate
         // reopened rather than let every child share it.
         let src = tag_rootfs.unwrap_or(&restored);
-        if !lazy_child_disk(src, backing)? {
-            crate::chain::reflink_copy(src, backing)
+        if tag_rootfs.is_none() && rootfs_delta::json_path(src).exists() {
+            bail!(
+                "{} holds a rootfs delta but its snapshot records no rootfs; refusing to \
+                 restore it without its template",
+                src.display()
+            );
+        }
+        let base = delta.as_ref().map_or(src, |(_, b)| b.as_path());
+        if !lazy_child_disk(base, backing)? {
+            crate::chain::reflink_copy(base, backing)
                 .with_context(|| format!("child rootfs backing {}", backing.display()))?;
+        }
+        if let Some((d, _)) = &delta {
+            d.apply(&rootfs_delta::data_path(src), backing)
+                .with_context(|| {
+                    format!(
+                        "write the snapshot's rootfs delta over {}",
+                        backing.display()
+                    )
+                })?;
         }
         repoint_rootfs(sock, backing).with_context(|| {
             format!(
@@ -2139,8 +2190,10 @@ impl Vm {
 
 impl Vm {
     /// Give a paused VM's rootfs a durable home for the snapshot about to be
-    /// taken of it: clone this child's own backing into `dir`, and point the
-    /// drive there so the vmstate records a path the new snapshot owns.
+    /// taken of it: clone this child's own backing into `dir` (for a child of
+    /// a lazy template, only the blocks it wrote; see [`rootfs_delta`]), and
+    /// point the drive there so the vmstate records a path the new snapshot
+    /// owns.
     ///
     /// Without this, a snapshot of a restored child records the child's
     /// backing — a file in a work dir that dies with the child — so the new
@@ -2153,9 +2206,9 @@ impl Vm {
     /// (booted directly, or restored from a snapshot that recorded no rootfs,
     /// or a read-only rootfs): its drive already points at a durable file.
     ///
-    /// `copy(home, dst)` makes `dst` a copy of the child's backing `home`;
+    /// `copy(home, dst)` makes `dst` a copy of any other backing `home`;
     /// [`crate::chain::reflink_copy`] unless the backing needs another way
-    /// (a child disk of a lazily served template).
+    /// (a lazy child disk on a file system whose blocks are over 4 KiB).
     pub fn detour_rootfs_into(
         &self,
         dir: &Path,
@@ -2172,8 +2225,19 @@ impl Vm {
             .map(|(_, rest)| rest.to_string())
             .unwrap_or_else(|| "rootfs.ext4".to_string());
         let path = dir.join(name);
-        copy(&home, &path)
-            .with_context(|| format!("clone child rootfs into {}", path.display()))?;
+        if let Some(lazy) = rootfs_delta::LazyChild::of(&home) {
+            let stored = lazy
+                .write_delta(&path)
+                .with_context(|| format!("write child rootfs delta into {}", dir.display()))?;
+            tracing::info!(
+                snapshot = %dir.display(),
+                stored,
+                "branch rootfs: lazy child's written blocks only"
+            );
+        } else {
+            copy(&home, &path)
+                .with_context(|| format!("clone child rootfs into {}", path.display()))?;
+        }
         // Built before the PATCH so that a failed PATCH still points the drive
         // home on drop — Firecracker may have taken it before the read-back.
         let detour = RootfsDetour {
@@ -2618,6 +2682,7 @@ impl Snapshot {
                 enable_diff_snapshots: false,
                 socket_wait_timeout_secs: DEFAULT_SOCKET_WAIT_SECS,
                 sync_guest_clocks: false,
+                lazy_root: None,
             },
             work_dir,
         )
@@ -2882,6 +2947,7 @@ impl Snapshot {
             let pid = c.pid;
             let backing = backings[i].clone();
             let tag_rootfs = tag_rootfs.clone();
+            let lazy_root = opts.lazy_root.clone();
             let resume_on_load = backing.is_none();
             let body = match &c.memfd {
                 Some(region) => serde_json::json!({
@@ -2916,6 +2982,7 @@ impl Snapshot {
                             &body,
                             tag_rootfs.as_deref(),
                             &backing,
+                            lazy_root.as_deref(),
                         ),
                         None => api_call(&sock, "PUT", "/snapshot/load", &body).map(|()| false),
                     }
@@ -3438,7 +3505,7 @@ mod tests {
         std::fs::write(&base, b"base").unwrap();
         let backing = dir.join("child-1.rootfs.ext4");
         let fc = FakeFirecracker::start("noresume", base.to_str().unwrap(), false, false);
-        let r = load_paused_rebind_rootfs_and_resume(&fc.sock, "{}", Some(&base), &backing);
+        let r = load_paused_rebind_rootfs_and_resume(&fc.sock, "{}", Some(&base), &backing, None);
         assert!(r.is_err(), "a child left on the shared base must fail");
         let requests = fc.requests();
         assert!(
@@ -3459,7 +3526,8 @@ mod tests {
         let backing = dir.join("child-1.rootfs.ext4");
         let fc = FakeFirecracker::start("writable", base.to_str().unwrap(), false, true);
         let used =
-            load_paused_rebind_rootfs_and_resume(&fc.sock, "{}", Some(&base), &backing).unwrap();
+            load_paused_rebind_rootfs_and_resume(&fc.sock, "{}", Some(&base), &backing, None)
+                .unwrap();
         assert!(used);
         assert_eq!(std::fs::read(&backing).unwrap(), b"base");
         assert_eq!(
@@ -3490,7 +3558,8 @@ mod tests {
         let backing = dir.join("child-1.rootfs.ext4");
         let fc = FakeFirecracker::start("lazy", target.to_str().unwrap(), false, true);
         let used =
-            load_paused_rebind_rootfs_and_resume(&fc.sock, "{}", Some(&target), &backing).unwrap();
+            load_paused_rebind_rootfs_and_resume(&fc.sock, "{}", Some(&target), &backing, None)
+                .unwrap();
         assert!(used);
         let disk = std::fs::read_link(&backing).expect("backing is a link into the view");
         let clones = std::fs::canonicalize(view.join("clones")).unwrap();
@@ -3498,6 +3567,341 @@ mod tests {
         assert!(disk.exists(), "the view made the child's disk");
         assert_eq!(fc.requests().last().map(String::as_str), Some("PATCH /vm"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A fake lazy template laid out like `forkd-lazy` lays one out:
+    /// `<tagdir>/mnt` is the view (marker, base rootfs, `clones/`), the
+    /// child's written blocks live in the sparse `<tagdir>/clones/<n>`, and
+    /// the template's recorded rootfs path is a symlink into the view. The
+    /// fake view cannot fetch, so its base stands in for template bytes that
+    /// a real view would pull from the store.
+    #[cfg(target_os = "linux")]
+    struct FakeLazyTemplate {
+        dir: PathBuf,
+        tagdir: PathBuf,
+        target: PathBuf,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl FakeLazyTemplate {
+        const SIZE: u64 = 64 << 20;
+
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("forkd-lazy-delta-{label}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let tagdir = dir.join("lazy").join("tpl");
+            let view = tagdir.join("mnt");
+            std::fs::create_dir_all(view.join("clones")).unwrap();
+            std::fs::create_dir_all(tagdir.join("clones")).unwrap();
+            std::fs::write(view.join(LAZY_VIEW_MARKER), b"").unwrap();
+            let target = dir.join("snapshots").join("tpl").join("rootfs.ext4");
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(view.join("rootfs.ext4"), &target).unwrap();
+            let t = Self {
+                dir,
+                tagdir,
+                target,
+            };
+            t.publish(&vec![0xABu8; Self::SIZE as usize]);
+            t
+        }
+
+        /// (Re)publish the template with `base` as its rootfs: the view's
+        /// base and the manifest as `forkd lazy-pack` writes it.
+        fn publish(&self, base: &[u8]) {
+            use sha2::{Digest, Sha256};
+            std::fs::write(self.tagdir.join("mnt").join("rootfs.ext4"), base).unwrap();
+            std::fs::write(
+                self.tagdir.join("manifest.json"),
+                serde_json::json!({
+                    "tag": "tpl",
+                    "rootfs_target": self.target,
+                    "rootfs": {
+                        "object": "rootfs.chunks",
+                        "size": Self::SIZE,
+                        "chunks": [],
+                        "sha256": format!("{:x}", Sha256::digest(base)),
+                    },
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+
+        /// Restore a child of `rootfs` (the tag's recorded rootfs) with a
+        /// fake Firecracker; returns the child and its Firecracker.
+        fn child(&self, name: &str, rootfs: &Path) -> (Vm, FakeFirecracker) {
+            let backing = self.dir.join(format!("child-{name}.rootfs.ext4"));
+            let fc = FakeFirecracker::start(name, rootfs.to_str().unwrap(), false, true);
+            let lazy = self.dir.join("lazy");
+            assert!(load_paused_rebind_rootfs_and_resume(
+                &fc.sock,
+                "{}",
+                Some(rootfs),
+                &backing,
+                Some(&lazy)
+            )
+            .unwrap());
+            // A real process for Drop to kill: the fake Firecracker is a thread.
+            let proc = std::process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .unwrap();
+            let vm = Vm {
+                pid: proc.id(),
+                proc: Some(proc),
+                sock: fc.sock.clone(),
+                console: self.dir.join(format!("{name}.console")),
+                netns: None,
+                cgroup: None,
+                memfd: None,
+                backing: Some(backing),
+            };
+            (vm, fc)
+        }
+
+        /// What the view would do for a guest write of `data` at `offset`
+        /// into the child's disk: the view's clone shows base + writes, the
+        /// local delta holds only the written blocks.
+        fn guest_write(&self, vm: &Vm, offset: u64, data: &[u8]) {
+            use std::os::unix::fs::FileExt;
+            let disk = std::fs::read_link(vm.backing.as_ref().unwrap()).unwrap();
+            let name = disk.file_name().unwrap();
+            let view_clone = std::fs::OpenOptions::new().write(true).open(&disk).unwrap();
+            if view_clone.metadata().unwrap().len() == 0 {
+                // First write: what the view reads for this child is the base.
+                let base = std::fs::read(self.tagdir.join("mnt").join("rootfs.ext4")).unwrap();
+                view_clone.write_all_at(&base, 0).unwrap();
+            }
+            view_clone.write_all_at(data, offset).unwrap();
+            let delta = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(self.tagdir.join("clones").join(name))
+                .unwrap();
+            delta.set_len(Self::SIZE).unwrap();
+            delta.write_all_at(data, offset).unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for FakeLazyTemplate {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Bytes on disk under `dir`, symlinks not followed.
+    #[cfg(target_os = "linux")]
+    fn stored_bytes(dir: &Path) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| std::fs::symlink_metadata(e.path()).unwrap())
+            .filter(|m| m.is_file())
+            .map(|m| m.blocks() * 512)
+            .sum()
+    }
+
+    /// Item 4314: a pause of a child of a lazy template ran out of its 240 s
+    /// bound copying the template through the view. The snapshot of such a
+    /// child must hold the blocks the child wrote and a reference to its
+    /// template, never the template's bytes.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_lazy_child_snapshot_stores_only_the_blocks_it_wrote() {
+        let t = FakeLazyTemplate::new("pause");
+        let (vm, fc) = t.child("pause", &t.target);
+        let written = vec![0x5Au8; 8192];
+        t.guest_write(&vm, 1 << 20, &written);
+
+        let snap = t.dir.join("snapshots").join("paused");
+        std::fs::create_dir_all(&snap).unwrap();
+        let detour = vm
+            .detour_rootfs_into(&snap, |h, p| crate::chain::reflink_copy(h, p).map(|_| ()))
+            .unwrap()
+            .expect("a child has a backing");
+        assert_eq!(rootfs_drive(&fc.sock).unwrap().0, detour.path());
+        let stored = stored_bytes(&snap);
+        assert!(
+            stored <= written.len() as u64 + 64 * 1024,
+            "the snapshot stored {stored} bytes for a child that wrote {}: it copied the \
+             template instead of the child's writes",
+            written.len()
+        );
+        detour.finish().unwrap();
+        assert_eq!(
+            rootfs_drive(&fc.sock).unwrap().0,
+            *vm.backing.as_ref().unwrap()
+        );
+    }
+
+    /// The other half: a child restored from that snapshot reads back what
+    /// the paused child wrote, on top of the template.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_child_of_a_lazy_child_snapshot_reads_back_its_writes() {
+        use std::os::unix::fs::FileExt;
+        let t = FakeLazyTemplate::new("resume");
+        let (vm, _fc) = t.child("before", &t.target);
+        let first = vec![0x11u8; 4096];
+        let second: Vec<u8> = (0..12288u32).map(|i| (i % 251) as u8).collect();
+        t.guest_write(&vm, 0, &first);
+        t.guest_write(&vm, (40 << 20) + 4096, &second);
+
+        let snap = t.dir.join("snapshots").join("paused");
+        std::fs::create_dir_all(&snap).unwrap();
+        let detour = vm
+            .detour_rootfs_into(&snap, |h, p| crate::chain::reflink_copy(h, p).map(|_| ()))
+            .unwrap()
+            .unwrap();
+        let rootfs = detour.path().to_path_buf();
+        detour.finish().unwrap();
+        drop(vm);
+
+        let (resumed, _fc2) = t.child("after", &rootfs);
+        let disk = std::fs::File::open(resumed.backing.as_ref().unwrap()).unwrap();
+        let mut got = vec![0u8; first.len()];
+        disk.read_exact_at(&mut got, 0).unwrap();
+        assert_eq!(got, first);
+        let mut got = vec![0u8; second.len()];
+        disk.read_exact_at(&mut got, (40 << 20) + 4096).unwrap();
+        assert_eq!(got, second);
+    }
+
+    /// Review of item 4314: a delta is only valid over the template it was
+    /// written over. With that template no longer served on the node, a
+    /// whole file at its old path must not stand in for it: the restore
+    /// fails by name, before Firecracker opens anything.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_lazy_child_snapshot_refuses_a_template_it_was_not_written_over() {
+        let t = FakeLazyTemplate::new("wrongbase");
+        let (vm, _fc) = t.child("before", &t.target);
+        t.guest_write(&vm, 0, &[0x11u8; 4096]);
+        let snap = t.dir.join("snapshots").join("paused");
+        std::fs::create_dir_all(&snap).unwrap();
+        let detour = vm
+            .detour_rootfs_into(&snap, |h, p| crate::chain::reflink_copy(h, p).map(|_| ()))
+            .unwrap()
+            .unwrap();
+        let rootfs = detour.path().to_path_buf();
+        detour.finish().unwrap();
+        drop(vm);
+
+        // The lazy tag is gone; another template was baked at its path.
+        std::fs::remove_dir_all(&t.tagdir).unwrap();
+        std::fs::remove_file(&t.target).unwrap();
+        std::fs::write(&t.target, vec![0xCDu8; FakeLazyTemplate::SIZE as usize]).unwrap();
+
+        let backing = t.dir.join("child-after.rootfs.ext4");
+        let fc = FakeFirecracker::start("after", rootfs.to_str().unwrap(), false, true);
+        let err = load_paused_rebind_rootfs_and_resume(
+            &fc.sock,
+            "{}",
+            Some(&rootfs),
+            &backing,
+            Some(&t.dir.join("lazy")),
+        )
+        .expect_err("a delta must not be written over another template");
+        assert!(
+            format!("{err:#}").contains("serve template `tpl` here first"),
+            "{err:#}"
+        );
+        assert!(fc.requests().is_empty(), "refused before the load");
+    }
+
+    /// Review of item 4314: the template republished with one changed byte
+    /// and the same chunk layout is another template. A delta written over
+    /// the old one must not be written over it.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_lazy_child_snapshot_refuses_its_template_republished_with_one_byte_changed() {
+        let t = FakeLazyTemplate::new("republished");
+        let (vm, _fc) = t.child("before", &t.target);
+        t.guest_write(&vm, 0, &[0x11u8; 4096]);
+        let snap = t.dir.join("snapshots").join("paused");
+        std::fs::create_dir_all(&snap).unwrap();
+        let detour = vm
+            .detour_rootfs_into(&snap, |h, p| crate::chain::reflink_copy(h, p).map(|_| ()))
+            .unwrap()
+            .unwrap();
+        let rootfs = detour.path().to_path_buf();
+        detour.finish().unwrap();
+        drop(vm);
+
+        let mut base = vec![0xABu8; FakeLazyTemplate::SIZE as usize];
+        base[8 << 20] = 0xAC;
+        t.publish(&base);
+
+        let backing = t.dir.join("child-after.rootfs.ext4");
+        let fc = FakeFirecracker::start("after", rootfs.to_str().unwrap(), false, true);
+        let err = load_paused_rebind_rootfs_and_resume(
+            &fc.sock,
+            "{}",
+            Some(&rootfs),
+            &backing,
+            Some(&t.dir.join("lazy")),
+        )
+        .expect_err("a delta must not be written over a changed template");
+        assert!(
+            format!("{err:#}").contains("serve template `tpl` here first"),
+            "{err:#}"
+        );
+        assert!(fc.requests().is_empty(), "refused before the load");
+    }
+
+    /// Review of item 4314: the template is looked up only in the node's
+    /// lazy store, never in a store the snapshot's own files could supply
+    /// next to its recorded rootfs path.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_lazy_child_snapshot_never_takes_its_template_from_beside_its_rootfs() {
+        let t = FakeLazyTemplate::new("planted");
+        let (vm, _fc) = t.child("before", &t.target);
+        t.guest_write(&vm, 0, &[0x11u8; 4096]);
+        let snap = t.dir.join("snapshots").join("paused");
+        let deep = snap.join("x").join("y");
+        std::fs::create_dir_all(&deep).unwrap();
+        let detour = vm
+            .detour_rootfs_into(&deep, |h, p| crate::chain::reflink_copy(h, p).map(|_| ()))
+            .unwrap()
+            .unwrap();
+        let rootfs = detour.path().to_path_buf();
+        detour.finish().unwrap();
+        drop(vm);
+
+        // A store the pack could carry, three levels above the rootfs, with
+        // the template's manifest and other bytes; the node's tag is gone.
+        let planted = snap.join("lazy").join("tpl");
+        std::fs::create_dir_all(planted.join("cache")).unwrap();
+        let fake = planted.join("cache").join("rootfs.ext4");
+        std::fs::write(&fake, vec![0xEEu8; FakeLazyTemplate::SIZE as usize]).unwrap();
+        let mut m: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(t.tagdir.join("manifest.json")).unwrap())
+                .unwrap();
+        m["rootfs_target"] = serde_json::json!(fake);
+        std::fs::write(planted.join("manifest.json"), m.to_string()).unwrap();
+        std::fs::remove_dir_all(&t.tagdir).unwrap();
+
+        let backing = t.dir.join("child-after.rootfs.ext4");
+        let fc = FakeFirecracker::start("after", rootfs.to_str().unwrap(), false, true);
+        let err = load_paused_rebind_rootfs_and_resume(
+            &fc.sock,
+            "{}",
+            Some(&rootfs),
+            &backing,
+            Some(&t.dir.join("lazy")),
+        )
+        .expect_err("a template beside the snapshot must not be used");
+        assert!(
+            format!("{err:#}").contains("serve template `tpl` here first"),
+            "{err:#}"
+        );
+        assert!(fc.requests().is_empty(), "refused before the load");
     }
 
     #[test]
@@ -3511,7 +3915,8 @@ mod tests {
         let backing = dir.join("child-1.rootfs.squashfs");
         let fc = FakeFirecracker::start("readonly", base.to_str().unwrap(), true, true);
         let used =
-            load_paused_rebind_rootfs_and_resume(&fc.sock, "{}", Some(&base), &backing).unwrap();
+            load_paused_rebind_rootfs_and_resume(&fc.sock, "{}", Some(&base), &backing, None)
+                .unwrap();
         assert!(!used);
         assert!(!backing.exists(), "a read-only rootfs must not be copied");
         assert_eq!(
@@ -3543,8 +3948,9 @@ mod tests {
                 );
                 let backing = dir.join(format!("child-{i}.rootfs.ext4"));
                 thread::spawn(move || {
-                    let used = load_paused_rebind_rootfs_and_resume(&fc.sock, "{}", None, &backing)
-                        .unwrap();
+                    let used =
+                        load_paused_rebind_rootfs_and_resume(&fc.sock, "{}", None, &backing, None)
+                            .unwrap();
                     assert!(used, "a writable unrecorded rootfs must get a backing");
                     let (now, _) = rootfs_drive(&fc.sock).unwrap();
                     assert_eq!(now, backing, "child must run on its own backing");
@@ -4432,6 +4838,7 @@ mod tests {
             enable_diff_snapshots: false,
             socket_wait_timeout_secs: DEFAULT_SOCKET_WAIT_SECS,
             sync_guest_clocks: false,
+            lazy_root: None,
         };
 
         let fork_result = snapshot

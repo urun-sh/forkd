@@ -36,13 +36,20 @@
 //! older `forkd unpack` clients keep working. Only chains of depth ≥ 1
 //! force v2.
 //!
-//! ## Pack format v3 (v1 with a rootfs delta)
+//! ## Pack format v3 (v1 with a pack-time rootfs delta; read only)
 //!
 //! The v1 layout whose rootfs ships as `rootfs.delta` inside the tar: the
 //! blocks that differ from a lazily served template, named by
 //! [`Manifest::rootfs_delta`] (see `forkd_lazy::delta`). No sidecar.
-//! Older clients refuse it by version instead of restoring a sandbox with
-//! no disk.
+//! Written by `forkd pack --rootfs-delta` in v0.5.3-urun.10 only; unpack
+//! still restores it.
+//!
+//! ## Pack format v4 (v1 with a lazy child's pause delta)
+//!
+//! The v1 layout of a lazy template child's snapshot: `<rootfs>.delta` and
+//! `<rootfs>.delta.json`, recorded by the pause itself
+//! (`forkd_vmm::rootfs_delta`), ship in the tar. No sidecar. Older clients
+//! refuse v3 and v4 by version instead of restoring a sandbox with no disk.
 //!
 //! The manifest's `forkd_pack_version` lets us evolve the format
 //! without breaking older clients — `unpack` rejects any pack whose
@@ -62,15 +69,25 @@ use std::time::Instant;
 pub const PACK_FORMAT_VERSION: u32 = 2;
 
 /// Maximum pack format version this binary's `unpack` understands.
-/// Bump in lockstep with `PACK_FORMAT_VERSION` whenever a new layout
-/// is added. Older packs unpack via their version-specific path.
-pub const MAX_SUPPORTED_PACK_VERSION: u32 = 3;
+/// Equal to the newest version any `pack` path emits. Older packs unpack
+/// via their version-specific path.
+pub const MAX_SUPPORTED_PACK_VERSION: u32 = PACK_FORMAT_VERSION_ROOTFS_DELTA;
 
-/// A v1 pack whose rootfs is a delta against a lazy template.
+/// v3: a v1 pack whose rootfs is `rootfs.delta` against a lazy template,
+/// taken at pack time (`forkd_lazy::delta`). Read only: `forkd pack` no
+/// longer writes it (v0.5.3-urun.10 did), and a lazy child's pause now
+/// ships as [`PACK_FORMAT_VERSION_ROOTFS_DELTA`].
 pub const PACK_FORMAT_VERSION_DELTA: u32 = 3;
 
 /// The rootfs delta's name inside a v3 pack.
 pub const ROOTFS_DELTA_FILE: &str = "rootfs.delta";
+
+/// A v1-layout pack whose rootfs is a delta over a lazy template
+/// (`forkd_vmm::rootfs_delta`): `<rootfs>.delta` + `<rootfs>.delta.json`
+/// in the tar body, no sidecar. Its own version so a forkd that cannot
+/// place the delta refuses the pack at unpack instead of restoring a child
+/// without its disk.
+pub const PACK_FORMAT_VERSION_ROOTFS_DELTA: u32 = 4;
 
 /// `manifest.toml` shipped at the root of every pack.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -228,54 +245,6 @@ pub fn pack(
     out_path: &Path,
     rootfs_zstd_level: i32,
 ) -> Result<Manifest> {
-    pack_snapshot(
-        tag,
-        description,
-        base_image,
-        snap_dir,
-        out_path,
-        rootfs_zstd_level,
-        None,
-    )
-}
-
-/// [`pack`], shipping the rootfs as a v3 delta against `base` (whose
-/// complete local copy is `base_rootfs`, see
-/// `forkd_lazy::delta::base_rootfs`) instead of a whole sidecar. Writes
-/// `forkd_lazy::delta::BASE_FILE` beside the pack, so a restoring node can
-/// fetch the template before it unpacks. A chained snapshot packs as v2
-/// with a sidecar, as before.
-#[allow(clippy::too_many_arguments)]
-pub fn pack_with_rootfs_delta(
-    tag: &str,
-    description: Option<String>,
-    base_image: Option<String>,
-    snap_dir: &Path,
-    out_path: &Path,
-    rootfs_zstd_level: i32,
-    base: &forkd_lazy::delta::RootfsBase,
-    base_rootfs: &Path,
-) -> Result<Manifest> {
-    pack_snapshot(
-        tag,
-        description,
-        base_image,
-        snap_dir,
-        out_path,
-        rootfs_zstd_level,
-        Some((base, base_rootfs)),
-    )
-}
-
-fn pack_snapshot(
-    tag: &str,
-    description: Option<String>,
-    base_image: Option<String>,
-    snap_dir: &Path,
-    out_path: &Path,
-    rootfs_zstd_level: i32,
-    delta_base: Option<(&forkd_lazy::delta::RootfsBase, &Path)>,
-) -> Result<Manifest> {
     // v0.5: peek at snapshot.json to decide v1 vs v2. A snapshot dir
     // with `parent_tag` set isn't self-restorable on its own — its
     // `memory.bin` is a delta — so packing it alone would produce a
@@ -319,66 +288,21 @@ fn pack_snapshot(
         );
     }
 
+    // A lazy template's child: its rootfs is the blocks it wrote plus a
+    // reference to the template, shipped in the tar body. The rootfs path
+    // itself is a symlink to the template and is never read.
+    let delta_name = rootfs_delta_name(snap_dir)?;
+
     // #242 / review #295 r6: ship the rootfs as a content-addressed
     // `.rootfs.zst` sidecar next to the pack — the SINGLE portable
     // rootfs transport. Returns `Ok(None)` (with a warning) when the
     // snapshot records no rootfs or the file is missing; in that case
     // the pack is produced without a portable rootfs and will only
-    // restore on the packing host. v3: the rootfs travels in the tar as
-    // a delta against a lazy template instead.
-    let (rootfs, rootfs_delta, delta_file) = match delta_base {
-        Some((base, base_rootfs)) => {
-            let (r, f) =
-                emit_rootfs_delta(snap_dir, out_path, base, base_rootfs, rootfs_zstd_level)?;
-            (None, Some(r), Some(f))
-        }
-        None => (
-            emit_rootfs_sidecar(snap_dir, out_path, rootfs_zstd_level)?,
-            None,
-            None,
-        ),
+    // restore on the packing host.
+    let rootfs = match delta_name {
+        Some(_) => None,
+        None => emit_rootfs_sidecar(snap_dir, out_path, rootfs_zstd_level)?,
     };
-    let packed = pack_v1_body(
-        tag,
-        description,
-        base_image,
-        snap_dir,
-        out_path,
-        rootfs,
-        rootfs_delta,
-        delta_file.as_deref(),
-    );
-    if let Some(f) = &delta_file {
-        let _ = std::fs::remove_file(f);
-    }
-    let manifest = packed?;
-    if let Some(d) = &manifest.rootfs_delta {
-        forkd_lazy::delta::write_base(pack_dir(out_path), &d.base)?;
-    }
-    Ok(manifest)
-}
-
-/// Directory a pack is written into (its sidecars go beside it).
-fn pack_dir(pack_path: &Path) -> &Path {
-    match pack_path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    }
-}
-
-/// The v1 tar body: manifest first, then the snapshot's files (and a v3
-/// rootfs delta, read from `delta_file`).
-#[allow(clippy::too_many_arguments)]
-fn pack_v1_body(
-    tag: &str,
-    description: Option<String>,
-    base_image: Option<String>,
-    snap_dir: &Path,
-    out_path: &Path,
-    rootfs: Option<RootfsRef>,
-    rootfs_delta: Option<RootfsDeltaRef>,
-    delta_file: Option<&Path>,
-) -> Result<Manifest> {
     // Review #295 blocker 2 / 2026-08-22: when a portable sidecar was
     // emitted, rootfs.ext4 is NOT in the tar body and must NOT be listed
     // in `manifest.files` — otherwise unpack's verification (which checks
@@ -387,38 +311,44 @@ fn pack_v1_body(
     // placed. The sidecar carries the rootfs integrity itself via
     // RootfsRef.sha256. Skipped before hashing: a branch's rootfs lives in
     // the snapshot dir, and hashing it here would read it a second time.
-    let rootfs_filename: Option<String> = rootfs
-        .as_ref()
-        .map(|r| r.target_path.as_str())
-        .or(rootfs_delta.as_ref().map(|d| d.target_path.as_str()))
-        .and_then(|p| Path::new(p).file_name())
-        .map(|s| s.to_string_lossy().into_owned());
+    let rootfs_filename: Option<String> = match &delta_name {
+        Some(name) => Some(name.clone()),
+        None => rootfs
+            .as_ref()
+            .and_then(|r| Path::new(&r.target_path).file_name())
+            .map(|s| s.to_string_lossy().into_owned()),
+    };
 
+    let mut names: Vec<String> = SNAPSHOT_FILES.iter().map(|n| n.to_string()).collect();
+    if let Some(name) = &delta_name {
+        // Before memory.bin, keeping the largest file last.
+        names.insert(
+            names.len() - 1,
+            format!("{name}{}", forkd_vmm::rootfs_delta::JSON_SUFFIX),
+        );
+        names.insert(
+            names.len() - 1,
+            format!("{name}{}", forkd_vmm::rootfs_delta::DATA_SUFFIX),
+        );
+    }
     let mut files: Vec<FileEntry> = Vec::new();
-    for name in SNAPSHOT_FILES {
+    for name in &names {
         let path = snap_dir.join(name);
-        if !path.exists() || rootfs_filename.as_deref() == Some(*name) {
+        if !path.exists() || rootfs_filename.as_deref() == Some(name.as_str()) {
             continue;
         }
         let meta = std::fs::metadata(&path).with_context(|| format!("stat {}", path.display()))?;
         let sha = sha256_file(&path)?;
         files.push(FileEntry {
-            path: (*name).to_string(),
+            path: name.clone(),
             size: meta.len(),
             sha256: sha,
         });
     }
-    if let Some(delta) = delta_file {
-        files.push(FileEntry {
-            path: ROOTFS_DELTA_FILE.to_string(),
-            size: std::fs::metadata(delta)?.len(),
-            sha256: sha256_file(delta)?,
-        });
-    }
 
     let manifest = Manifest {
-        forkd_pack_version: if rootfs_delta.is_some() {
-            PACK_FORMAT_VERSION_DELTA
+        forkd_pack_version: if delta_name.is_some() {
+            PACK_FORMAT_VERSION_ROOTFS_DELTA
         } else {
             PACK_FORMAT_VERSION_V1
         },
@@ -431,7 +361,7 @@ fn pack_v1_body(
         files: files.clone(),
         chain: Vec::new(),
         rootfs,
-        rootfs_delta,
+        rootfs_delta: None,
     };
 
     // Write manifest as a temp file we'll include in the tar. Doing this
@@ -465,10 +395,7 @@ fn pack_v1_body(
         // rootfs.ext4 is not in `files` when a portable sidecar was
         // emitted (retain above removed it), so it is never tar'd — the
         // sidecar is the single transport (review #295).
-        let path = match delta_file {
-            Some(d) if entry.path == ROOTFS_DELTA_FILE => d.to_path_buf(),
-            _ => snap_dir.join(&entry.path),
-        };
+        let path = snap_dir.join(&entry.path);
         let mut f = File::open(&path).with_context(|| format!("open {}", path.display()))?;
         tar.append_file(&entry.path, &mut f)
             .with_context(|| format!("append {} to tar", entry.path))?;
@@ -485,80 +412,6 @@ fn pack_threads() -> u32 {
         .map(|n| n.get())
         .unwrap_or(4)
         .min(16) as u32
-}
-
-/// v3: write the snapshot's rootfs as a delta against `base` into a
-/// scratch file beside the pack. Returns the manifest ref and the file.
-fn emit_rootfs_delta(
-    snap_dir: &Path,
-    pack_path: &Path,
-    base: &forkd_lazy::delta::RootfsBase,
-    base_rootfs: &Path,
-    level: i32,
-) -> Result<(RootfsDeltaRef, std::path::PathBuf)> {
-    let rootfs_path = read_local_snapshot_meta(snap_dir)
-        .and_then(|m| m.rootfs)
-        .filter(|p| p.exists())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "{} records no rootfs on disk; there is nothing to take a delta of",
-                snap_dir.display()
-            )
-        })?;
-    let delta = pack_dir(pack_path).join(format!(
-        ".{ROOTFS_DELTA_FILE}.partial-{}",
-        std::process::id()
-    ));
-    eprintln!(
-        "==> rootfs delta of {} against template '{}'...",
-        rootfs_path.display(),
-        base.tag
-    );
-    let t = Instant::now();
-    let stats = match write_rootfs_delta(&rootfs_path, base_rootfs, &delta, level) {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = std::fs::remove_file(&delta);
-            return Err(e);
-        }
-    };
-    eprintln!(
-        "    {} changed of {} ({} compared, {} shared with the template), {} shipped, in {:.1}s",
-        human_bytes(stats.changed_bytes),
-        human_bytes(stats.size),
-        human_bytes(stats.compared_bytes),
-        human_bytes(stats.shared_bytes),
-        human_bytes(std::fs::metadata(&delta).map(|m| m.len()).unwrap_or(0)),
-        t.elapsed().as_secs_f64(),
-    );
-    Ok((
-        RootfsDeltaRef {
-            target_path: rootfs_path.to_string_lossy().into_owned(),
-            size: stats.size,
-            base: base.clone(),
-        },
-        delta,
-    ))
-}
-
-#[cfg(target_os = "linux")]
-fn write_rootfs_delta(
-    child: &Path,
-    base: &Path,
-    out: &Path,
-    level: i32,
-) -> Result<forkd_lazy::delta::DeltaStats> {
-    forkd_lazy::delta::write_delta(child, base, out, level)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn write_rootfs_delta(
-    _child: &Path,
-    _base: &Path,
-    _out: &Path,
-    _level: i32,
-) -> Result<forkd_lazy::delta::DeltaStats> {
-    bail!("rootfs deltas need Linux")
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1206,6 +1059,29 @@ pub fn rootfs_sidecar_name(sha256: &str) -> String {
     format!("{}.rootfs.zst", &sha256[..sha256.len().min(16)])
 }
 
+/// The snapshot's rootfs file name when its rootfs is a delta over a lazy
+/// template (`<name>.delta.json` beside it in `snap_dir`).
+fn rootfs_delta_name(snap_dir: &Path) -> Result<Option<String>> {
+    let Some(rootfs) = read_local_snapshot_meta(snap_dir).and_then(|m| m.rootfs) else {
+        return Ok(None);
+    };
+    if !forkd_vmm::rootfs_delta::json_path(&rootfs).exists() {
+        return Ok(None);
+    }
+    let name = rootfs
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .context("rootfs delta path has no file name")?;
+    if !forkd_vmm::rootfs_delta::json_path(&snap_dir.join(&name)).exists() {
+        bail!(
+            "rootfs delta {} is outside the snapshot dir {}",
+            rootfs.display(),
+            snap_dir.display()
+        );
+    }
+    Ok(Some(name))
+}
+
 /// #242: emit the rootfs as a content-addressed `.rootfs.zst` sidecar
 /// next to `pack_path`, and return the manifest reference. The rootfs
 /// lives outside the snapshot dir (`from-image` keeps it under
@@ -1227,6 +1103,14 @@ fn emit_rootfs_sidecar(snap_dir: &Path, pack_path: &Path, level: i32) -> Result<
             return Ok(None);
         }
     };
+    if forkd_vmm::rootfs_delta::json_path(&rootfs_path).exists() {
+        // Compressing it would read the whole template through its view.
+        bail!(
+            "{} is a lazy template child's rootfs delta; only a single-snapshot pack \
+             can carry it",
+            rootfs_path.display()
+        );
+    }
     if !rootfs_path.exists() {
         eprintln!(
             "⚠ rootfs {} referenced by the snapshot is missing — packing without it; \
@@ -1455,8 +1339,14 @@ pub fn lazy_pack_from_pack(
                 if !m.chain.is_empty() {
                     bail!("chain (v2) pack: compact the chain and re-publish before lazy-packing");
                 }
-                if m.rootfs_delta.is_some() {
+                if m.forkd_pack_version == PACK_FORMAT_VERSION_DELTA {
                     bail!("rootfs delta (v3) pack: lazy-pack the template it was taken against");
+                }
+                if m.forkd_pack_version == PACK_FORMAT_VERSION_ROOTFS_DELTA {
+                    bail!(
+                        "this pack's rootfs is a lazy template child's delta over its template; \
+                         it cannot be lazy-packed on its own"
+                    );
                 }
                 manifest = Some(m);
             }
@@ -1764,16 +1654,18 @@ mod tests {
     #[allow(clippy::assertions_on_constants)]
     fn pack_format_versions_are_in_lockstep() {
         // v0.5 Phase 3: writer emits v2 for chained snapshots; reader
-        // accepts both v1 and v2. The "max supported" constant must
-        // be ≥ what the writer emits, else our own packs wouldn't
-        // unpack — exact equality is the invariant we want to defend.
+        // accepts v1, v2, v3 (a template rootfs delta taken at pack time;
+        // read only) and v4 (a lazy child's pause delta). The "max
+        // supported" constant must equal the newest version any writer path
+        // emits, else our own packs wouldn't unpack.
         // Clippy flags `PACK_FORMAT_VERSION_V1 < PACK_FORMAT_VERSION`
         // as "constant comparison", but that's exactly the point: this
         // test fails *at compile time* if a future bump breaks the
         // V1 < CURRENT ordering invariant.
         assert_eq!(PACK_FORMAT_VERSION, 2);
         assert_eq!(PACK_FORMAT_VERSION_DELTA, 3);
-        assert_eq!(MAX_SUPPORTED_PACK_VERSION, PACK_FORMAT_VERSION_DELTA);
+        assert_eq!(PACK_FORMAT_VERSION_ROOTFS_DELTA, 4);
+        assert_eq!(MAX_SUPPORTED_PACK_VERSION, PACK_FORMAT_VERSION_ROOTFS_DELTA);
         assert!(PACK_FORMAT_VERSION_V1 < PACK_FORMAT_VERSION);
     }
 
@@ -1987,12 +1879,12 @@ mod tests {
         );
     }
 
-    /// A v3 pack ships only the rootfs blocks that differ from the
-    /// template, names the template beside the pack, and restores the
-    /// exact disk from the template's copy.
+    /// A v3 pack (written by `forkd pack --rootfs-delta` in v0.5.3-urun.10;
+    /// nothing writes it now) still unpacks and rebuilds the exact disk
+    /// from the template's copy.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_rootfs_delta_pack_ships_the_change_and_rebuilds_the_disk() {
+    fn a_v3_rootfs_delta_pack_still_unpacks_and_rebuilds_the_disk() {
         let tmp = tempfile::tempdir().unwrap();
         let template = tmp.path().join("template.ext4");
         let mut disk: Vec<u8> = (0..8u32 << 20)
@@ -2001,12 +1893,15 @@ mod tests {
         std::fs::write(&template, &disk).unwrap();
         disk[(3 << 20) + 100..(3 << 20) + 100 + 4096].fill(0xAB);
 
-        let src = tmp.path().join("snapshots").join("ckpt-a");
+        let src = tmp.path().join("src");
         std::fs::create_dir_all(&src).unwrap();
         std::fs::write(src.join("vmstate"), b"vmstate-bytes").unwrap();
         std::fs::write(src.join("memory.bin"), vec![0u8; 4096]).unwrap();
-        let rootfs = src.join("rootfs.ext4");
-        std::fs::write(&rootfs, &disk).unwrap();
+        let rootfs = tmp
+            .path()
+            .join("snapshots")
+            .join("ckpt-a")
+            .join("rootfs.ext4");
         std::fs::write(
             src.join("snapshot.json"),
             format!(
@@ -2015,51 +1910,63 @@ mod tests {
             ),
         )
         .unwrap();
+        let child = tmp.path().join("child.ext4");
+        std::fs::write(&child, &disk).unwrap();
+        forkd_lazy::delta::write_delta(&child, &template, &src.join(ROOTFS_DELTA_FILE), 3).unwrap();
 
         let base = forkd_lazy::delta::RootfsBase {
             tag: "omarchy".into(),
             digest: "d".repeat(64),
         };
-        let out_dir = tmp.path().join("out");
-        std::fs::create_dir(&out_dir).unwrap();
-        let pack_out = out_dir.join("a.tar.zst");
-        let m = pack_with_rootfs_delta(
-            "ckpt-a",
-            None,
-            None,
-            &src,
-            &pack_out,
-            PACK_ROOTFS_ZSTD_LEVEL,
-            &base,
-            &template,
-        )
-        .expect("pack");
-        assert_eq!(m.forkd_pack_version, PACK_FORMAT_VERSION_DELTA);
-        assert!(m.rootfs.is_none(), "a delta pack has no sidecar");
-        let delta = m.rootfs_delta.clone().expect("delta ref");
-        assert_eq!(delta.size, disk.len() as u64);
-        assert_eq!(delta.base, base);
-        assert!(!m.files.iter().any(|f| f.path == "rootfs.ext4"));
-        assert_eq!(forkd_lazy::delta::read_base(&out_dir), Some(base.clone()));
-        let shipped: Vec<_> = std::fs::read_dir(&out_dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
+        let files: Vec<FileEntry> = ["snapshot.json", "vmstate", ROOTFS_DELTA_FILE, "memory.bin"]
+            .iter()
+            .map(|name| FileEntry {
+                path: name.to_string(),
+                size: std::fs::metadata(src.join(name)).unwrap().len(),
+                sha256: sha256_file(&src.join(name)).unwrap(),
+            })
             .collect();
-        assert!(
-            !shipped
-                .iter()
-                .any(|n| n.ends_with(".rootfs.zst") || n.contains("partial")),
-            "{shipped:?}"
-        );
-        let packed = std::fs::metadata(&pack_out).unwrap().len();
-        assert!(
-            packed < 256 * 1024,
-            "an 8 KiB change packed to {packed} bytes"
-        );
+        let m = Manifest {
+            forkd_pack_version: PACK_FORMAT_VERSION_DELTA,
+            tag: "ckpt-a".into(),
+            description: None,
+            base_image: None,
+            created_at: "now".into(),
+            forkd_version: "0.5.3".into(),
+            parent_tag: None,
+            files: files.clone(),
+            chain: Vec::new(),
+            rootfs: None,
+            rootfs_delta: Some(RootfsDeltaRef {
+                target_path: rootfs.to_string_lossy().into_owned(),
+                size: disk.len() as u64,
+                base: base.clone(),
+            }),
+        };
+        let pack_out = tmp.path().join("a.tar.zst");
+        let zstd_writer = zstd::Encoder::new(File::create(&pack_out).unwrap(), 0)
+            .unwrap()
+            .auto_finish();
+        let mut tar = tar::Builder::new(zstd_writer);
+        let manifest_toml = toml::to_string_pretty(&m).unwrap();
+        let mut header = tar::Header::new_gnu();
+        header.set_size(manifest_toml.len() as u64);
+        header.set_mode(0o644);
+        header.set_mtime(0);
+        header.set_cksum();
+        tar.append_data(&mut header, "manifest.toml", manifest_toml.as_bytes())
+            .unwrap();
+        for f in &files {
+            tar.append_file(&f.path, &mut File::open(src.join(&f.path)).unwrap())
+                .unwrap();
+        }
+        tar.finish().unwrap();
+        drop(tar);
 
         let dst = tmp.path().join("dst");
         let m2 = unpack(&pack_out, &dst).expect("unpack");
         let delta2 = m2.rootfs_delta.expect("delta ref survives unpack");
+        assert_eq!(delta2.base, base);
         let rebuilt = tmp.path().join("rebuilt").join("rootfs.ext4");
         place_rootfs_delta(&dst.join(ROOTFS_DELTA_FILE), &delta2, &template, &rebuilt)
             .expect("place");

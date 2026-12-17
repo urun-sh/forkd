@@ -458,7 +458,7 @@ fn pack_v1_body(
     }
     for (name, delta) in deltas {
         files.push(FileEntry {
-            path: (*name).to_string(),
+            path: String::from(*name),
             size: std::fs::metadata(delta)?.len(),
             sha256: sha256_file(delta)?,
         });

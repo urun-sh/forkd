@@ -2411,6 +2411,14 @@ async fn branch_sandbox(
         let _ = std::fs::remove_dir_all(&snap_dir);
         return server_error(&format!("write snapshot.json: {e}"));
     }
+    // The template this branch's rootfs can ship as a delta against (the
+    // source's lazy tag, or the base the source tag was restored onto).
+    // Without it a pack ships the whole rootfs, so a failure only warns.
+    if let Some(base) = forkd_lazy::delta::base_of_source(&s.snapshot_root, &source_snapshot_tag) {
+        if let Err(e) = forkd_lazy::delta::write_base(&snap_dir, &base) {
+            tracing::warn!(tag = %tag, error = %e, "branch: recording the rootfs base failed");
+        }
+    }
 
     let (diff_ms, diff_physical_bytes, diff_logical_bytes) = match diff_metrics {
         Some((ms, phys, log)) => (Some(ms), Some(phys), Some(log)),

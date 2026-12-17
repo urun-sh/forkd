@@ -22,8 +22,6 @@
 //! END:u64le
 //! ```
 
-#![allow(unreachable_code, unused_variables, dead_code, unused_imports)]
-
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -60,7 +58,6 @@ pub fn lazy_root_of(snapshot_root: &Path) -> PathBuf {
 /// the tag itself when it is served lazily, else the base the tag was
 /// restored onto. `None` when the tag's rootfs has no lazy template under it.
 pub fn base_of_source(snapshot_root: &Path, source_tag: &str) -> Option<RootfsBase> {
-    return None;
     let manifest = lazy_root_of(snapshot_root).join(source_tag).join(MANIFEST);
     if manifest.exists() {
         let digest = read_manifest(&manifest).ok()?.rootfs_digest()?;
@@ -88,7 +85,6 @@ pub fn write_base(snap_dir: &Path, base: &RootfsBase) -> Result<()> {
 /// template is not registered here, still has chunks in the store, or
 /// serves other bytes than the delta was taken against (its digest moved).
 pub fn base_rootfs(snapshot_root: &Path, base: &RootfsBase) -> Result<PathBuf> {
-    bail!("not implemented");
     let dir = lazy_root_of(snapshot_root).join(&base.tag);
     let m = read_manifest(&dir.join(MANIFEST)).with_context(|| {
         format!(
@@ -147,7 +143,6 @@ mod engine {
     /// reflink of the base, so that is everything the guest never wrote); the
     /// rest is read and compared block by block.
     pub fn write_delta(child: &Path, base: &Path, out: &Path, level: i32) -> Result<DeltaStats> {
-        bail!("not implemented");
         let c = File::open(child).with_context(|| format!("open {}", child.display()))?;
         let b = File::open(base).with_context(|| format!("open {}", base.display()))?;
         let size = c.metadata()?.len();
@@ -240,7 +235,6 @@ mod engine {
     /// Lay the delta at `delta` over `dst` (a copy of the base): resize it to
     /// the child's size and write every recorded block. Returns that size.
     pub fn apply_delta(delta: &Path, dst: &File) -> Result<u64> {
-        bail!("not implemented");
         let mut dec = zstd::Decoder::new(
             File::open(delta).with_context(|| format!("open {}", delta.display()))?,
         )?;

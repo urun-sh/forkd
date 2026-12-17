@@ -551,6 +551,36 @@ enum Cmd {
         #[arg(long, env = "FORKD_HUB_URL")]
         hub: Option<String>,
     },
+    /// Write a template's lazy store directory: `manifest.json`, `vmstate`,
+    /// `memory.chunks`, `rootfs.chunks`. Each 4 MiB chunk is its own zstd
+    /// frame (all-zero chunks are not stored), so a node serves the
+    /// template with range reads and fetches only what its guests touch.
+    /// Upload the directory to `forkd-templates/<tag>/lazy/`.
+    LazyPack {
+        /// Tag of the local snapshot to pack (a flat snapshot, not a chain).
+        #[arg(long, required_unless_present = "pack", conflicts_with = "pack")]
+        tag: Option<String>,
+        /// Convert a published `.forkd-snapshot.tar.zst` (rootfs sidecar
+        /// beside it) instead, streaming: nothing is unpacked to disk.
+        #[arg(long)]
+        pack: Option<PathBuf>,
+        /// Output directory.
+        #[arg(long, short)]
+        out: PathBuf,
+        /// zstd level per chunk.
+        #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(i32).range(1..=22))]
+        level: i32,
+    },
+    /// Set a lazy manifest's prefetch list from a recorded trace (the JSON
+    /// `GET /v1/snapshots/<tag>/lazy/trace` returns after a create + exec).
+    LazyPrefetch {
+        /// `manifest.json` written by `forkd lazy-pack`; rewritten in place.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Trace JSON: `{"memory":[chunk,...],"rootfs":[chunk,...]}`.
+        #[arg(long)]
+        trace: PathBuf,
+    },
     /// List local snapshots with sizes.
     Images,
     /// Diagnose host setup. Checks KVM, tap device, ip_forward, netns,
@@ -997,6 +1027,13 @@ fn main() -> Result<()> {
             rootfs_zstd_level,
         } => pack_cmd(tag, out, description, base_image, rootfs_zstd_level),
         Cmd::Unpack { path, tag, force } => unpack_cmd(path, tag, force),
+        Cmd::LazyPack {
+            tag,
+            pack,
+            out,
+            level,
+        } => lazy_pack_cmd(tag, pack, out, level),
+        Cmd::LazyPrefetch { manifest, trace } => lazy_prefetch_cmd(manifest, trace),
         Cmd::Pull {
             target,
             tag,
@@ -1248,6 +1285,79 @@ fn pack_cmd(
     eprintln!(
         "  next: scp/upload, then `forkd unpack {}` on the target host",
         out_path.display()
+    );
+    Ok(())
+}
+
+fn lazy_pack_cmd(
+    tag: Option<String>,
+    pack: Option<PathBuf>,
+    out: PathBuf,
+    level: i32,
+) -> Result<()> {
+    let t = Instant::now();
+    let m = match (tag, pack) {
+        (_, Some(pack)) => {
+            eprintln!("==> lazy-packing {} → {}", pack.display(), out.display());
+            hub::lazy_pack_from_pack(&pack, &out, level)?
+        }
+        (Some(tag), None) => {
+            validate_tag(&tag)?;
+            let snap = load_snapshot_meta(&snapshot_dir(&tag))?;
+            if snap.parent_tag.is_some() {
+                bail!("'{tag}' is a chained snapshot; `forkd snapshot-compact` it into a flat tag first");
+            }
+            if !snap.volumes.is_empty() {
+                bail!("'{tag}' has volumes; a lazy template serves only memory and rootfs");
+            }
+            eprintln!("==> lazy-packing '{tag}' → {}", out.display());
+            forkd_lazy::pack_snapshot(
+                &tag,
+                &snap.vmstate,
+                &snap.memory,
+                snap.rootfs.as_deref(),
+                &out,
+                forkd_lazy::DEFAULT_CHUNK_SIZE,
+                level,
+            )?
+        }
+        (None, None) => bail!("give --tag or --pack"),
+    };
+    for (name, f) in m.files() {
+        let stored = f.chunks.iter().filter(|c| c.is_some()).count();
+        eprintln!(
+            "    {name}: {} MiB in {} chunks, {stored} stored, {} MiB compressed",
+            f.size >> 20,
+            f.chunks.len(),
+            f.stored_bytes() >> 20
+        );
+    }
+    eprintln!("✓ lazy pack in {:.1}s", t.elapsed().as_secs_f64());
+    Ok(())
+}
+
+fn lazy_prefetch_cmd(manifest: PathBuf, trace: PathBuf) -> Result<()> {
+    let mut m = forkd_lazy::read_manifest(&manifest)?;
+    let raw = std::fs::read(&trace).with_context(|| format!("read {}", trace.display()))?;
+    m.prefetch =
+        serde_json::from_slice(&raw).with_context(|| format!("parse {}", trace.display()))?;
+    m.validate()?;
+    forkd_lazy::write_manifest(&manifest, &m)?;
+    let bytes = |list: &[u32], f: Option<&forkd_lazy::LazyFile>| -> u64 {
+        f.map(|f| {
+            list.iter()
+                .filter_map(|&i| f.chunks[i as usize])
+                .map(|c| c.len as u64)
+                .sum()
+        })
+        .unwrap_or(0)
+    };
+    eprintln!(
+        "✓ prefetch: {} memory + {} rootfs chunks, {} MiB to fetch ahead of demand",
+        m.prefetch.memory.len(),
+        m.prefetch.rootfs.len(),
+        (bytes(&m.prefetch.memory, Some(&m.memory)) + bytes(&m.prefetch.rootfs, m.rootfs.as_ref()))
+            >> 20
     );
     Ok(())
 }

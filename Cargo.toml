@@ -5,6 +5,7 @@ members = [
     "crates/forkd-controller",
     "crates/forkd-cli",
     "crates/forkd-uffd",
+    "crates/forkd-lazy",
     "experiments/v0.4-uffd-wp-poc",
     "experiments/v0.4-kvm-uffd-wp-poc",
     "experiments/v0.4-thp-uffd-wp-poc",

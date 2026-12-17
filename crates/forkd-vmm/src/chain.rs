@@ -316,8 +316,12 @@ fn copy_base_memory(src: &Path, dst: &Path) -> Result<u64> {
     fallback_stream_copy(src_f, dst_f, src, dst)
 }
 
-/// Last-resort full read+write of the base. Used when the host FS
-/// doesn't support reflink for this `(src, dst)` pair.
+/// Last-resort copy of the base. Used when the host FS doesn't support
+/// reflink for this `(src, dst)` pair. On Linux it copies only the data
+/// extents `SEEK_DATA`/`SEEK_HOLE` report and leaves holes as holes: a
+/// 40 GiB rootfs with 15 GB written copies 15 GB, and a lazy template's
+/// child disk (whose view reports never-stored chunks as holes) is not
+/// pulled from the store in full. Returns the logical size.
 fn fallback_stream_copy(
     mut src_f: std::fs::File,
     mut dst_f: std::fs::File,
@@ -325,6 +329,12 @@ fn fallback_stream_copy(
     dst: &Path,
 ) -> Result<u64> {
     use std::io::{copy, Seek, SeekFrom};
+    #[cfg(target_os = "linux")]
+    if let Some(n) = sparse_copy(&src_f, &dst_f)
+        .with_context(|| format!("sparse copy {} -> {}", src.display(), dst.display()))?
+    {
+        return Ok(n);
+    }
     // We tried reflink and failed mid-call on Linux; on non-Linux
     // builds we skipped straight here. Rewind both fds either way.
     src_f
@@ -336,6 +346,45 @@ fn fallback_stream_copy(
     let n = copy(&mut src_f, &mut dst_f)
         .with_context(|| format!("stream copy {} -> {}", src.display(), dst.display()))?;
     Ok(n)
+}
+
+/// Copy `src`'s data extents into `dst` at the same offsets and size `dst`
+/// to match. `None` when the source cannot answer `SEEK_DATA`.
+#[cfg(target_os = "linux")]
+fn sparse_copy(src_f: &std::fs::File, dst_f: &std::fs::File) -> std::io::Result<Option<u64>> {
+    use std::os::unix::fs::FileExt;
+    use std::os::unix::io::AsRawFd;
+    let len = src_f.metadata()?.len();
+    let fd = src_f.as_raw_fd();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut pos: libc::off_t = 0;
+    while (pos as u64) < len {
+        // SAFETY: lseek on an open fd; no memory is passed.
+        let data = unsafe { libc::lseek(fd, pos, libc::SEEK_DATA) };
+        if data < 0 {
+            let e = std::io::Error::last_os_error();
+            match e.raw_os_error() {
+                Some(libc::ENXIO) => break,
+                Some(libc::EINVAL) if pos == 0 => return Ok(None),
+                _ => return Err(e),
+            }
+        }
+        // SAFETY: as above.
+        let hole = unsafe { libc::lseek(fd, data, libc::SEEK_HOLE) };
+        if hole < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let (mut off, end) = (data as u64, (hole as u64).min(len));
+        while off < end {
+            let n = buf.len().min((end - off) as usize);
+            src_f.read_exact_at(&mut buf[..n], off)?;
+            dst_f.write_all_at(&buf[..n], off)?;
+            off += n as u64;
+        }
+        pos = hole;
+    }
+    dst_f.set_len(len)?;
+    Ok(Some(len))
 }
 
 /// `FICLONE` is `_IOW(0x94, 9, int)` = `0x4004_9409`. The kernel matches
@@ -585,6 +634,40 @@ mod tests {
         assert!(msg.contains("already exists"), "got: {msg}");
         // Output is intact.
         assert_eq!(std::fs::read(&out_path).unwrap(), b"don't overwrite me");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fallback_copy_keeps_holes_and_bytes() {
+        use std::os::unix::fs::FileExt;
+        let dir = std::env::temp_dir().join(format!("forkd-sparse-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src");
+        let f = std::fs::File::create(&src).unwrap();
+        // Data, a 64 MiB hole, data, and a hole at the tail.
+        f.write_all_at(&[0xAA; 8192], 0).unwrap();
+        f.write_all_at(&[0xBB; 4096], 64 << 20).unwrap();
+        f.set_len(96 << 20).unwrap();
+        drop(f);
+        let dst = dir.join("dst");
+        let src_f = std::fs::File::open(&src).unwrap();
+        let dst_f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&dst)
+            .unwrap();
+        let n = super::fallback_stream_copy(src_f, dst_f, &src, &dst).unwrap();
+        assert_eq!(n, 96 << 20);
+        assert_eq!(std::fs::read(&dst).unwrap(), std::fs::read(&src).unwrap());
+        use std::os::unix::fs::MetadataExt;
+        let blocks = std::fs::metadata(&dst).unwrap().blocks();
+        assert!(
+            blocks * 512 < 32 << 20,
+            "holes were written out: {} bytes",
+            blocks * 512
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }

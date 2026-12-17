@@ -317,6 +317,20 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<()> {
         prewarm_scratch_dir: cfg.prewarm_scratch_dir.clone(),
         #[cfg(target_os = "linux")]
         live_in_flight: Mutex::new(HashMap::new()),
+        // Beside the snapshot root, so a hydrated rootfs is on the same
+        // filesystem and reflinks into child backings.
+        #[cfg(target_os = "linux")]
+        lazy: {
+            let lazy = forkd_lazy::serve::LazyRoot::new(
+                cfg.snapshot_root.clone(),
+                cfg.snapshot_root
+                    .parent()
+                    .unwrap_or(&cfg.snapshot_root)
+                    .join("lazy"),
+            );
+            lazy.sweep();
+            lazy
+        },
         #[cfg(test)]
         _tempdir: None,
     });

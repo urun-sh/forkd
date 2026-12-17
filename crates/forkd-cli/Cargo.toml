@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 forkd-vmm = { path = "../forkd-vmm" }
+forkd-lazy = { path = "../forkd-lazy" }
 anyhow.workspace = true
 clap.workspace = true
 serde = { workspace = true }

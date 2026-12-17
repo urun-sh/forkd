@@ -94,7 +94,9 @@ case "$MODE" in
     build)
         echo "==> building from source via scripts/build-guest-kernel.sh"
         SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-        "$SCRIPT_DIR/build-guest-kernel.sh"
+        # The dev sandbox kernel: reference config + NFSv3 for volume mounts.
+        KERNEL_FRAGMENT="$SCRIPT_DIR/guest-kernel-e2b.config" \
+            "$SCRIPT_DIR/build-guest-kernel.sh"
         ;;
 esac
 

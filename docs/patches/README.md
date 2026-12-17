@@ -16,3 +16,5 @@ Until then the guest kernel is published by hand from a sandbox build (release
 `guest-kernel-6.1.141-desktop.1`, built in an `ubuntu-base 22.04.5` rootfs with jammy's gcc-11). The
 build is reproducible (`scripts/tests/build-guest-kernel-reproducible.sh`), so the workflow's jammy
 container gives the same bytes as long as it resolves the same compiler and binutils versions.
+
+`guest-kernel-e2b.yml` is the E2B dev kernel lane. It is not a patch: copy it to `.github/workflows/guest-kernel-e2b.yml`. It builds `scripts/guest-kernel-e2b.config`, fails unless the image has every fragment option `=y`, releases the image, and opens a PR that moves `scripts/install-guest-kernel.sh` to it.

@@ -35,6 +35,8 @@ pub mod serve;
 #[cfg(target_os = "linux")]
 mod fuse;
 
+pub mod delta;
+
 /// Format version of [`LazyManifest`].
 pub const SCHEMA: u32 = 1;
 
@@ -157,6 +159,22 @@ impl LazyManifest {
             v.push(("rootfs", r));
         }
         v
+    }
+
+    /// Identity of the rootfs bytes this manifest serves: sha256 over the
+    /// chunk size, the rootfs size and its chunk index. A rootfs delta names
+    /// its base by it. Re-tracing the prefetch list keeps it; repacking the
+    /// rootfs moves it. `None` for a template without a rootfs.
+    pub fn rootfs_digest(&self) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
+        let r = self.rootfs.as_ref()?;
+        let index = serde_json::to_vec(&(self.chunk_size, r.size, &r.chunks)).ok()?;
+        let mut hex = String::with_capacity(64);
+        for b in Sha256::digest(index) {
+            let _ = write!(hex, "{b:02x}");
+        }
+        Some(hex)
     }
 }
 

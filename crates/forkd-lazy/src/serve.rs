@@ -1273,4 +1273,43 @@ mod tests {
             root
         );
     }
+
+    #[test]
+    fn a_retired_tag_stops_filling_and_never_switches() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tag, objects, _mem, _root) = fixture(dir.path());
+        let (tx, rx) = std::sync::mpsc::channel();
+        // A tag dropped from the registry (DELETE, then a new registration
+        // of the same name) must not finish into the new one's files.
+        tag.retire();
+        tag.start_background(Box::new(move |_t: &LazyTag| tx.send(()).unwrap()));
+        assert!(rx.recv_timeout(Duration::from_secs(2)).is_err());
+        assert!(!tag.is_complete());
+        assert_eq!(objects.bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_pause_copy_of_a_child_disk_reads_only_local_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tag, objects, _mem, root) = fixture(dir.path());
+        let c = tag.clone_create("c").unwrap();
+        tag.clone_write(&c, 6 * CS + 10, &[7; 5000]).unwrap();
+        tag.clone_write(&c, 20 * CS, &[9; 4096]).unwrap();
+        let want = tag.clone_read(&c, 0, root.len() as u64).unwrap();
+
+        // Until every chunk is on the node, the copy refuses rather than
+        // pulling the template from the store while the guest is paused.
+        let dst = dir.path().join("snap-rootfs.ext4");
+        let before = objects.bytes.load(Ordering::Relaxed);
+        assert!(tag.copy_clone_to(&c, &dst).is_err());
+        assert_eq!(objects.bytes.load(Ordering::Relaxed), before);
+
+        tag.hydrate_now().unwrap();
+        assert_eq!(tag.status().hydrated_chunks, tag.status().total_chunks);
+        let before = objects.bytes.load(Ordering::Relaxed);
+        let _ = std::fs::remove_file(&dst);
+        tag.copy_clone_to(&c, &dst).unwrap();
+        assert_eq!(objects.bytes.load(Ordering::Relaxed), before);
+        assert_eq!(std::fs::read(&dst).unwrap(), want);
+    }
 }

@@ -3966,6 +3966,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_branch_that_fails_after_the_pause_resumes_the_sandbox() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        let state = test_state();
+        write_base_snapshot(&state, "py-base");
+        let sandbox_id = register_fake_sandbox(&state, "py-base");
+
+        // A stand-in firecracker that pauses, then refuses the snapshot, and
+        // records every state change it is asked for.
+        let dir = tempfile::TempDir::new().unwrap();
+        let sock = dir.path().join("fc.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let states = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = states.clone();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut conn) = conn else { return };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+                        let len = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if buf.len() >= end + 4 + len {
+                            break;
+                        }
+                    }
+                    match conn.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let req = String::from_utf8_lossy(&buf).to_string();
+                let (status, body) = if req.starts_with("GET /vm/config") {
+                    ("200 OK", "{}")
+                } else if req.starts_with("PATCH /vm ") {
+                    for s in ["Paused", "Resumed"] {
+                        if req.contains(s) {
+                            seen.lock().unwrap().push(s.to_string());
+                        }
+                    }
+                    ("204 No Content", "")
+                } else {
+                    ("400 Bad Request", r#"{"fault_message":"fake firecracker"}"#)
+                };
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let mut guest = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let vm = forkd_vmm::Vm::adopt(guest.id(), sock, dir.path().join("console"), None, None)
+            .expect("adopt the stand-in VM");
+        state.live_vms.lock().insert(sandbox_id.clone(), vm);
+
+        let resp = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/sandboxes/{sandbox_id}/branch"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "tag": "ckpt-refused" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !resp.status().is_success(),
+            "the refused snapshot must fail the branch"
+        );
+        assert_eq!(
+            *states.lock().unwrap(),
+            ["Paused", "Resumed"],
+            "a branch that fails after the pause must resume the sandbox"
+        );
+        assert!(state.live_vms.lock().contains_key(&sandbox_id));
+        assert!(guest.try_wait().unwrap().is_none());
+        state.live_vms.lock().remove(&sandbox_id);
+        let _ = guest.kill();
+        let _ = guest.wait();
+    }
+
+    #[tokio::test]
     async fn branch_parent_tag_with_full_mode_returns_400() {
         // parent_tag requires diff mode. Setting it with the default
         // (Full) BRANCH writes a non-chained snapshot, which would

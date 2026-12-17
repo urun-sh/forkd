@@ -585,7 +585,7 @@ enum Cmd {
         level: i32,
     },
     /// Set a lazy manifest's prefetch list from a recorded trace (the JSON
-    /// `GET /v1/snapshots/<tag>/lazy/trace` returns after a create + exec).
+    /// `forkd lazy-trace` writes).
     LazyPrefetch {
         /// `manifest.json` written by `forkd lazy-pack`; rewritten in place.
         #[arg(long)]
@@ -593,6 +593,33 @@ enum Cmd {
         /// Trace JSON: `{"memory":[chunk,...],"rootfs":[chunk,...]}`.
         #[arg(long)]
         trace: PathBuf,
+    },
+    /// Record a lazy template's prefetch list from a live child, through its
+    /// desktop coming up: poll `GET /v1/snapshots/<tag>/lazy/trace` for at
+    /// least `--min-secs`, stop once no new chunk was touched for
+    /// `--quiet-secs`, write the trace for `forkd lazy-prefetch`. Register
+    /// the tag lazily, restore one child of it at once (a child restored
+    /// before the tag is local reads through the lazy view for life, so its
+    /// every first touch lands in the trace), open its desktop, run this.
+    LazyTrace {
+        #[arg(long)]
+        tag: String,
+        /// Trace JSON to write.
+        #[arg(long, short)]
+        out: PathBuf,
+        /// Record at least this long: restore, envd, the desktop's first frame.
+        #[arg(long, default_value_t = 90)]
+        min_secs: u64,
+        /// Then stop once the trace has not grown for this long.
+        #[arg(long, default_value_t = 15)]
+        quiet_secs: u64,
+        /// Stop regardless after this long.
+        #[arg(long, default_value_t = 600)]
+        max_secs: u64,
+        #[arg(long, env = "FORKD_URL", default_value = "http://127.0.0.1:8889")]
+        daemon_url: String,
+        #[arg(long, env = "FORKD_TOKEN", hide_env_values = true)]
+        daemon_token: Option<String>,
     },
     /// List local snapshots with sizes.
     Images,
@@ -1057,6 +1084,21 @@ fn main() -> Result<()> {
             level,
         } => lazy_pack_cmd(tag, pack, out, level),
         Cmd::LazyPrefetch { manifest, trace } => lazy_prefetch_cmd(manifest, trace),
+        Cmd::LazyTrace {
+            tag,
+            out,
+            min_secs,
+            quiet_secs,
+            max_secs,
+            daemon_url,
+            daemon_token,
+        } => lazy_trace_cmd(
+            &tag,
+            &out,
+            [min_secs, quiet_secs, max_secs].map(Duration::from_secs),
+            &daemon_url,
+            daemon_token.as_deref(),
+        ),
         Cmd::Pull {
             target,
             tag,
@@ -1416,6 +1458,67 @@ fn lazy_pack_cmd(
         );
     }
     eprintln!("✓ lazy pack in {:.1}s", t.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// Whether a trace recording stops: past `max`, or past `min` once the
+/// trace has not grown for `quiet`.
+fn trace_done(elapsed: Duration, since_growth: Duration, limits: [Duration; 3]) -> bool {
+    let [min, quiet, max] = limits;
+    elapsed >= max || (elapsed >= min && since_growth >= quiet)
+}
+
+/// `forkd lazy-trace`: see [`Cmd::LazyTrace`]. `limits` is `[min, quiet, max]`.
+fn lazy_trace_cmd(
+    tag: &str,
+    out: &std::path::Path,
+    limits: [Duration; 3],
+    daemon_url: &str,
+    daemon_token: Option<&str>,
+) -> Result<()> {
+    let url = format!(
+        "{}/v1/snapshots/{tag}/lazy/trace",
+        daemon_url.trim_end_matches('/')
+    );
+    let t0 = Instant::now();
+    let mut grew = t0;
+    let mut seen = 0;
+    let trace = loop {
+        let mut req = ureq::get(&url);
+        if let Some(t) = daemon_token {
+            req = req.set("Authorization", &format!("Bearer {t}"));
+        }
+        let body = match req.call() {
+            Ok(r) => r.into_string().context("read the trace")?,
+            Err(ureq::Error::Status(code, r)) => {
+                bail!(
+                    "GET {url}: HTTP {code}: {}",
+                    r.into_string().unwrap_or_default()
+                )
+            }
+            Err(e) => bail!("GET {url}: {e}"),
+        };
+        let trace: forkd_lazy::Prefetch =
+            serde_json::from_str(&body).with_context(|| format!("parse {url}"))?;
+        let n = trace.memory.len() + trace.rootfs.len();
+        if n != seen {
+            seen = n;
+            grew = Instant::now();
+        }
+        if trace_done(t0.elapsed(), grew.elapsed(), limits) {
+            break trace;
+        }
+        thread::sleep(Duration::from_secs(1));
+    };
+    std::fs::write(out, serde_json::to_vec(&trace)?)
+        .with_context(|| format!("write {}", out.display()))?;
+    eprintln!(
+        "✓ trace: {} memory + {} rootfs chunks over {}s -> {}",
+        trace.memory.len(),
+        trace.rootfs.len(),
+        t0.elapsed().as_secs(),
+        out.display()
+    );
     Ok(())
 }
 
@@ -4569,6 +4672,18 @@ fn dir_size_bytes(dir: &std::path::Path) -> std::io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lazy_trace_records_through_min_then_stops_when_quiet_or_at_max() {
+        let s = Duration::from_secs;
+        let limits = [s(90), s(15), s(600)];
+        // The desktop is still coming up: a quiet spell before min goes on.
+        assert!(!trace_done(s(40), s(30), limits));
+        // Past min, chunks still arriving.
+        assert!(!trace_done(s(120), s(3), limits));
+        assert!(trace_done(s(120), s(15), limits));
+        assert!(trace_done(s(600), s(0), limits));
+    }
 
     #[test]
     fn parse_volume_basic() {

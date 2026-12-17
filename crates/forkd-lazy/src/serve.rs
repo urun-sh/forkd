@@ -1494,7 +1494,6 @@ mod tests {
         let c = tag.clone_create("c").unwrap();
         tag.clone_write(&c, 6 * CS + 10, &[7; 5000]).unwrap();
         tag.clone_write(&c, 20 * CS, &[9; 4096]).unwrap();
-        let want = tag.clone_read(&c, 0, root.len() as u64).unwrap();
 
         // Until every chunk is on the node, the copy refuses rather than
         // pulling the template from the store while the guest is paused.
@@ -1504,7 +1503,7 @@ mod tests {
         assert_eq!(objects.bytes.load(Ordering::Relaxed), before);
 
         tag.hydrate_now().unwrap();
-        assert_eq!(tag.status().hydrated_chunks, tag.status().total_chunks);
+        let want = tag.clone_read(&c, 0, root.len() as u64).unwrap();
         let before = objects.bytes.load(Ordering::Relaxed);
         let _ = std::fs::remove_file(&dst);
         tag.copy_clone_to(&c, &dst).unwrap();

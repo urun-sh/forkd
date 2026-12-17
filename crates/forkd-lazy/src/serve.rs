@@ -82,6 +82,7 @@ impl std::error::Error for Throttled {}
 /// plus up to half again so the fill threads do not retry in step.
 fn throttle_backoff(n: u32, retry_after: Option<Duration>) -> Duration {
     let wait = retry_after
+        .map(|d| d.max(THROTTLE_BASE))
         .unwrap_or_else(|| THROTTLE_BASE.saturating_mul(1u32.checked_shl(n).unwrap_or(u32::MAX)))
         .min(THROTTLE_MAX);
     let spread = (wait / 2).as_nanos() as u64;
@@ -233,11 +234,12 @@ const ABSENT: u8 = 0;
 /// A fill thread is fetching the chunk.
 const FETCHING: u8 = 1;
 const PRESENT: u8 = 2;
+/// A guest fault is fetching the chunk.
+const DEMAND_FETCHING: u8 = 3;
 
 /// The most a guest fault waits on the store, retries and throttling
 /// included: past it the read fails with EIO rather than stall the guest
 /// (and the FUSE worker serving it) for minutes of fill-paced backoff.
-#[allow(dead_code)] // red: the fix reads it
 const DEMAND_DEADLINE: Duration = Duration::from_secs(3);
 
 /// One lazily filled file: a sparse cache file plus per-chunk state.
@@ -315,42 +317,69 @@ impl Source {
         objects: &dyn Objects,
         stats: &Stats,
     ) -> std::io::Result<()> {
+        let demand = matches!(why, Why::Demand);
+        let mine = if demand { DEMAND_FETCHING } else { FETCHING };
         loop {
             match self.state[idx].load(Ordering::Acquire) {
                 PRESENT => return Ok(()),
                 ABSENT => {
                     if self.state[idx]
-                        .compare_exchange(ABSENT, FETCHING, Ordering::AcqRel, Ordering::Acquire)
+                        .compare_exchange(ABSENT, mine, Ordering::AcqRel, Ordering::Acquire)
                         .is_err()
                     {
                         continue;
                     }
                     let r = self.fetch(idx, why, objects, stats);
-                    self.settle(idx, FETCHING, r.is_ok());
-                    return r.map_err(|e| {
-                        tracing::error!(kind = ?self.kind, chunk = idx, error = %format!("{e:#}"), "lazy chunk fetch failed");
-                        std::io::Error::from_raw_os_error(libc::EIO)
-                    });
+                    self.settle(idx, mine, r.is_ok());
+                    return self.eio(idx, r);
+                }
+                // A guest fault never waits behind a fill (which may be
+                // backing off a throttled store for minutes): it reads the
+                // chunk itself, on its own deadline. Both write the same bytes.
+                FETCHING if demand => {
+                    let r = self.fetch(idx, why, objects, stats);
+                    if r.is_ok() {
+                        self.settle(idx, FETCHING, true);
+                    }
+                    return self.eio(idx, r);
                 }
                 _ => {
+                    // A fill waits out any fetch; a fault only another
+                    // fault's, which is bounded by DEMAND_DEADLINE.
                     let g = self.lock.lock().unwrap();
                     let _g = self
                         .cv
-                        .wait_while(g, |_| self.state[idx].load(Ordering::Acquire) == FETCHING)
+                        .wait_while(g, |_| match self.state[idx].load(Ordering::Acquire) {
+                            DEMAND_FETCHING => true,
+                            FETCHING => !demand,
+                            _ => false,
+                        })
                         .unwrap();
                 }
             }
         }
     }
 
+    fn eio(&self, idx: usize, r: Result<()>) -> std::io::Result<()> {
+        r.map_err(|e| {
+            tracing::error!(kind = ?self.kind, chunk = idx, error = %format!("{e:#}"), "lazy chunk fetch failed");
+            std::io::Error::from_raw_os_error(libc::EIO)
+        })
+    }
+
     /// A fetch of chunk `idx` that held it in state `from` ended: present
-    /// on success, absent again on failure. Wakes the waiters.
+    /// on success, absent again on failure, unless a guest fault's own read
+    /// made it present meanwhile (then it stays present, counted once).
+    /// Wakes the waiters.
     fn settle(&self, idx: usize, from: u8, ok: bool) {
-        let _ = from;
-        if ok {
+        let next = if ok { PRESENT } else { ABSENT };
+        if self.state[idx]
+            .compare_exchange(from, next, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+            && ok
+        {
             self.missing.fetch_sub(1, Ordering::AcqRel);
         }
-        self.state[idx].store(if ok { PRESENT } else { ABSENT }, Ordering::Release);
         let _g = self.lock.lock().unwrap();
         self.cv.notify_all();
     }
@@ -359,6 +388,10 @@ impl Source {
         let c = self.file.chunks[idx].expect("only stored chunks are fetched");
         let raw_len = self.file.chunk_len(self.chunk_size, idx) as usize;
         let t0 = Instant::now();
+        // A guest fault stops retrying at its deadline; a fill keeps the
+        // whole ladder.
+        let deadline = matches!(why, Why::Demand).then(|| t0 + DEMAND_DEADLINE);
+        let left = || deadline.map(|d| d.saturating_duration_since(Instant::now()));
         let (mut failures, mut throttles) = (0, 0);
         loop {
             let e = match objects
@@ -374,11 +407,19 @@ impl Source {
                 }
                 Err(e) => e,
             };
+            if left() == Some(Duration::ZERO) {
+                return Err(e.context(format!(
+                    "{:?} chunk {idx}: guest read past its {DEMAND_DEADLINE:?} deadline after \
+                     {failures} failed and {throttles} throttled reads",
+                    self.kind
+                )));
+            }
+            let cap = |d: Duration| left().map_or(d, |l| d.min(l));
             // A store asking to slow down is waited out, not spent from the
             // error budget; the fill slot stays held meanwhile.
             if let Some(t) = e.downcast_ref::<Throttled>() {
                 if throttles < THROTTLE_ATTEMPTS {
-                    std::thread::sleep(throttle_backoff(throttles, t.retry_after));
+                    std::thread::sleep(cap(throttle_backoff(throttles, t.retry_after)));
                     throttles += 1;
                     continue;
                 }
@@ -390,7 +431,7 @@ impl Source {
                     self.kind
                 )));
             }
-            std::thread::sleep(Duration::from_millis(100 << failures));
+            std::thread::sleep(cap(Duration::from_millis(100 << failures)));
         }
     }
 

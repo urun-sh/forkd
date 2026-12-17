@@ -1970,6 +1970,14 @@ async fn branch_sandbox(
         }
     };
 
+    // While the source still runs: a lazily served template fetches what
+    // is left of it now, so the pause below copies local files only.
+    let source_tag_memory_path = match prepare_source_memory(&s, &source_snapshot_tag).await {
+        Ok(p) => p,
+        Err(e) => return server_error(&format!("prepare the branch source: {e:#}")),
+    };
+    let copy_rootfs = child_rootfs_copier(&s);
+
     // Take the VM out of live_vms briefly; we'll put it back unconditionally
     // (even on failure) unless a concurrent DELETE on the same id happened.
     // Wrap in VmNetnsGuard so the netns index is released even if the
@@ -1995,10 +2003,6 @@ async fn branch_sandbox(
     let measure_diff = req.measure_diff;
     let diff_mode = effective_diff;
     let live_mode = effective_live;
-    let source_tag_memory_path = s
-        .snapshot_root
-        .join(&source_snapshot_tag)
-        .join("memory.bin");
     // Phase 1d: pick the cp source for diff mode. Prefer the previous
     // BRANCH output (chain), fall back to source tag (first BRANCH OR
     // chain broken by user-side deletion).
@@ -2074,6 +2078,7 @@ async fn branch_sandbox(
                         &dst_mem,
                         source_volumes.clone(),
                         &id_for_log,
+                        &copy_rootfs,
                     )?;
                     pause_ms = Some(live_pause_ms);
                     if req_wait {
@@ -2129,14 +2134,16 @@ async fn branch_sandbox(
                     };
 
                 let pause_start = std::time::Instant::now();
-                vm.pause()?;
+                // Resumes the source on every early return below. Declared
+                // before the rootfs detour, so the drive goes home first.
+                let paused = vm.pause_guard()?;
 
                 // A restored child's rootfs is its own backing, which dies
                 // with it. Point the drive at a copy this tag owns for the
                 // snapshot, so the vmstate records a durable path, and back
                 // before the source resumes (see `Vm::detour_rootfs_into`).
                 let rootfs_detour = vm
-                    .detour_rootfs_into(&snap_dir_for_task)
+                    .detour_rootfs_into(&snap_dir_for_task, |h, p| copy_rootfs(h, p))
                     .context("give the branch its own rootfs")?;
                 let branch_rootfs = rootfs_detour.as_ref().map(|d| d.path().to_path_buf());
 
@@ -2198,7 +2205,7 @@ async fn branch_sandbox(
                     if let Some(detour) = rootfs_detour {
                         detour.finish()?;
                     }
-                    let resume_result = vm.resume();
+                    let resume_result = paused.resume();
                     pause_ms = Some(pause_start.elapsed().as_millis() as u64);
 
                     // Wait for the background memory.bin copy to finish.
@@ -2262,7 +2269,7 @@ async fn branch_sandbox(
                     // (most likely still paused). We log and continue rather than
                     // returning Err, because the user's primary expectation (a valid
                     // new snapshot) has been met.
-                    let resume_result = vm.resume();
+                    let resume_result = paused.resume();
                     pause_ms = Some(pause_start.elapsed().as_millis() as u64);
                     if let Err(e) = resume_result {
                         tracing::warn!(
@@ -2486,6 +2493,64 @@ async fn branch_sandbox(
         return server_error(&format!("persist snapshot: {e:#}"));
     }
     (StatusCode::CREATED, Json(info)).into_response()
+}
+
+/// Copies a child's rootfs backing into a snapshot of the child.
+type RootfsCopier =
+    Box<dyn Fn(&std::path::Path, &std::path::Path) -> anyhow::Result<()> + Send + Sync>;
+
+/// A reflink, except for a child disk of a lazily served template: FICLONE
+/// cannot reach into its FUSE view, and a byte copy through the view would
+/// pull the whole template from the store with the child paused.
+fn child_rootfs_copier(s: &SharedState) -> RootfsCopier {
+    #[cfg(target_os = "linux")]
+    {
+        let s = s.clone();
+        Box::new(move |home: &std::path::Path, dst: &std::path::Path| {
+            match s.lazy.copy_child_disk(home, dst) {
+                Some(r) => r,
+                None => forkd_vmm::chain::reflink_copy(home, dst).map(|_| ()),
+            }
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = s;
+        Box::new(|home: &std::path::Path, dst: &std::path::Path| {
+            forkd_vmm::chain::reflink_copy(home, dst).map(|_| ())
+        })
+    }
+}
+
+/// Before pausing a child of `tag` for a snapshot: the file holding the
+/// tag's base memory, which a diff snapshot merges onto. A lazily served
+/// tag first fetches every chunk still in the store, while the child still
+/// runs, so the pause copies local files only.
+async fn prepare_source_memory(s: &SharedState, tag: &str) -> anyhow::Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let st = s.clone();
+        let t = tag.to_string();
+        let fetched = tokio::task::spawn_blocking(move || st.lazy.prepare_branch(&t))
+            .await
+            .context("lazy fetch task")?;
+        if let Some(r) = fetched {
+            return r.with_context(|| format!("fetch lazy template '{tag}'"));
+        }
+    }
+    Ok(snapshot_memory_path(&s.snapshot_root, tag))
+}
+
+/// A tag's base memory file: what its `snapshot.json` records (a lazily
+/// pulled tag keeps it outside the snapshot dir), else `memory.bin`.
+fn snapshot_memory_path(snapshot_root: &std::path::Path, tag: &str) -> PathBuf {
+    let dir = snapshot_root.join(tag);
+    std::fs::read_to_string(dir.join("snapshot.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<forkd_vmm::Snapshot>(&raw).ok())
+        .map(|snap| snap.memory)
+        .filter(|m| m.exists())
+        .unwrap_or_else(|| dir.join("memory.bin"))
 }
 
 /// Read the volumes list from a tagged snapshot's `snapshot.json` on disk.
@@ -2743,6 +2808,7 @@ fn run_live_branch_setup(
     dst_mem: &std::path::Path,
     source_volumes: Vec<forkd_vmm::VolumeSpec>,
     id_for_log: &str,
+    copy_rootfs: &RootfsCopier,
 ) -> anyhow::Result<(u64, LiveBranchWorker, Option<std::path::PathBuf>)> {
     use std::os::fd::AsRawFd;
 
@@ -2840,7 +2906,7 @@ fn run_live_branch_setup(
     // inside the pause window — near-free with reflink, a full rootfs copy
     // without it — because the copy has to match the vmstate's instant.
     let rootfs_detour = vm
-        .detour_rootfs_into(snap_dir)
+        .detour_rootfs_into(snap_dir, |h, p| copy_rootfs(h, p))
         .context("give the branch its own rootfs")?;
     let branch_rootfs = rootfs_detour.as_ref().map(|d| d.path().to_path_buf());
     vm.snapshot_vmstate_only(
@@ -3362,6 +3428,12 @@ async fn suspend_workspace(
         let _ = s.registry.remove_snapshot(&state_tag);
     }
 
+    // While the source still runs, as in `branch_sandbox`.
+    let source_memory_path = match prepare_source_memory(&s, &ws.source_snapshot_tag).await {
+        Ok(p) => p,
+        Err(e) => return server_error(&format!("prepare the suspend source: {e:#}")),
+    };
+    let copy_rootfs = child_rootfs_copier(&s);
     let vm = match s.live_vms.lock().remove(&sb_id) {
         Some(v) => v,
         None => return not_found(&format!("workspace's live sandbox {sb_id} is gone")),
@@ -3375,8 +3447,6 @@ async fn suspend_workspace(
         Some(sb_id.clone()),
     );
     let snap_dir_for_task = snap_dir.clone();
-    let source_tag = ws.source_snapshot_tag.clone();
-    let source_memory_path = s.snapshot_root.join(&source_tag).join("memory.bin");
     let last_chain = ws.last_branch_memory_path.clone();
     let diff_mode = req.diff;
 
@@ -3396,11 +3466,11 @@ async fn suspend_workspace(
             } else {
                 None
             };
-            vm.pause()?;
+            let paused = vm.pause_guard()?;
             // As in `branch_sandbox`: the state snapshot must own its rootfs,
             // not record the live child's backing, which dies with the child.
             let rootfs_detour = vm
-                .detour_rootfs_into(&snap_dir_for_task)
+                .detour_rootfs_into(&snap_dir_for_task, |h, p| copy_rootfs(h, p))
                 .context("give the workspace state its own rootfs")?;
             let state_rootfs = rootfs_detour.as_ref().map(|d| d.path().to_path_buf());
             let snap = if diff_mode {
@@ -3417,7 +3487,7 @@ async fn suspend_workspace(
                 if let Some(detour) = rootfs_detour {
                     detour.finish()?;
                 }
-                vm.resume()?;
+                paused.resume()?;
                 pause_ms = Some(pause_start.elapsed().as_millis() as u64);
                 if let Some(h) = cp_handle {
                     h.join()
@@ -3443,7 +3513,7 @@ async fn suspend_workspace(
                     detour.finish()?;
                 }
                 snap.rootfs = state_rootfs;
-                vm.resume()?;
+                paused.resume()?;
                 pause_ms = Some(pause_start.elapsed().as_millis() as u64);
                 snap
             };
@@ -3960,6 +4030,101 @@ mod tests {
             guest.try_wait().unwrap().is_none(),
             "the sandbox's VM process must still be running"
         );
+        state.live_vms.lock().remove(&sandbox_id);
+        let _ = guest.kill();
+        let _ = guest.wait();
+    }
+
+    #[tokio::test]
+    async fn a_branch_that_fails_after_the_pause_resumes_the_sandbox() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        let state = test_state();
+        write_base_snapshot(&state, "py-base");
+        let sandbox_id = register_fake_sandbox(&state, "py-base");
+
+        // A stand-in firecracker that pauses, then refuses the snapshot, and
+        // records every state change it is asked for.
+        let dir = tempfile::TempDir::new().unwrap();
+        let sock = dir.path().join("fc.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let states = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = states.clone();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut conn) = conn else { return };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+                        let len = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if buf.len() >= end + 4 + len {
+                            break;
+                        }
+                    }
+                    match conn.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let req = String::from_utf8_lossy(&buf).to_string();
+                let (status, body) = if req.starts_with("GET /vm/config") {
+                    ("200 OK", "{}")
+                } else if req.starts_with("PATCH /vm ") {
+                    for s in ["Paused", "Resumed"] {
+                        if req.contains(s) {
+                            seen.lock().unwrap().push(s.to_string());
+                        }
+                    }
+                    ("204 No Content", "")
+                } else {
+                    ("400 Bad Request", r#"{"fault_message":"fake firecracker"}"#)
+                };
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let mut guest = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let vm = forkd_vmm::Vm::adopt(guest.id(), sock, dir.path().join("console"), None, None)
+            .expect("adopt the stand-in VM");
+        state.live_vms.lock().insert(sandbox_id.clone(), vm);
+
+        let resp = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/sandboxes/{sandbox_id}/branch"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "tag": "ckpt-refused" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !resp.status().is_success(),
+            "the refused snapshot must fail the branch"
+        );
+        assert_eq!(
+            *states.lock().unwrap(),
+            ["Paused", "Resumed"],
+            "a branch that fails after the pause must resume the sandbox"
+        );
+        assert!(state.live_vms.lock().contains_key(&sandbox_id));
+        assert!(guest.try_wait().unwrap().is_none());
         state.live_vms.lock().remove(&sandbox_id);
         let _ = guest.kill();
         let _ = guest.wait();

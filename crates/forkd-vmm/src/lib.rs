@@ -2152,7 +2152,15 @@ impl Vm {
     /// child's own backing. Returns `None` for a VM with no backing of its own
     /// (booted directly, or restored from a snapshot that recorded no rootfs,
     /// or a read-only rootfs): its drive already points at a durable file.
-    pub fn detour_rootfs_into(&self, dir: &Path) -> Result<Option<RootfsDetour<'_>>> {
+    ///
+    /// `copy(home, dst)` makes `dst` a copy of the child's backing `home`;
+    /// [`crate::chain::reflink_copy`] unless the backing needs another way
+    /// (a child disk of a lazily served template).
+    pub fn detour_rootfs_into(
+        &self,
+        dir: &Path,
+        copy: impl FnOnce(&Path, &Path) -> Result<()>,
+    ) -> Result<Option<RootfsDetour<'_>>> {
         let Some(home) = self.backing.clone() else {
             return Ok(None);
         };
@@ -2164,7 +2172,7 @@ impl Vm {
             .map(|(_, rest)| rest.to_string())
             .unwrap_or_else(|| "rootfs.ext4".to_string());
         let path = dir.join(name);
-        crate::chain::reflink_copy(&home, &path)
+        copy(&home, &path)
             .with_context(|| format!("clone child rootfs into {}", path.display()))?;
         // Built before the PATCH so that a failed PATCH still points the drive
         // home on drop — Firecracker may have taken it before the read-back.

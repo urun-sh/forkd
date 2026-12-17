@@ -412,6 +412,50 @@ mod tests {
     }
 
     #[test]
+    fn rootfs_digest_moves_with_one_byte_of_the_rootfs_and_the_same_chunk_layout() {
+        // Noise does not compress, so zstd stores each chunk raw: a changed
+        // byte keeps every chunk's offset and length.
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let a: Vec<u8> = (0..2 * 65536)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+        let mut b = a.clone();
+        b[70_000] ^= 0x5A;
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = |name: &str, data: &[u8]| {
+            let src = dir.path().join(name);
+            std::fs::write(&src, data).unwrap();
+            let rootfs = pack_file(&src, &dir.path().join(format!("{name}.chunks")), "r", 65536, 3)
+                .unwrap();
+            LazyManifest {
+                schema: SCHEMA,
+                tag: "tpl".into(),
+                chunk_size: 65536,
+                rootfs_target: None,
+                memory: rootfs.clone(),
+                rootfs: Some(rootfs),
+                prefetch: Prefetch::default(),
+            }
+        };
+        let (ma, mb) = (manifest("a", &a), manifest("b", &b));
+        assert_eq!(
+            serde_json::to_value(&ma.rootfs.as_ref().unwrap().chunks).unwrap(),
+            serde_json::to_value(&mb.rootfs.as_ref().unwrap().chunks).unwrap(),
+            "the same chunk layout"
+        );
+        assert_ne!(
+            ma.rootfs_digest(),
+            mb.rootfs_digest(),
+            "a republished template with one byte changed must not match"
+        );
+    }
+
+    #[test]
     fn corrupted_chunk_fails_to_decode() {
         let data = patterned(8192, &[]);
         let frame = compress_chunk(&data, 3).unwrap().unwrap();

@@ -46,6 +46,10 @@
 #   # Stock Firecracker reference config, no extra options:
 #   KERNEL_FRAGMENT= ./scripts/build-guest-kernel.sh
 #
+#   # E2B dev sandbox kernel: reference config + NFSv3 for volume mounts:
+#   KERNEL_FRAGMENT=scripts/guest-kernel-e2b.config OUT_PATH=/tmp/vmlinux-e2b \
+#     ./scripts/build-guest-kernel.sh
+#
 # Requires
 # --------
 #

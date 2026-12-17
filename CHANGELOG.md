@@ -6,6 +6,13 @@ Versioning](https://semver.org/spec/v2.0.0.html) once it reaches
 
 ## Unreleased
 
+### E2B guest kernel: NFSv3 for volume mounts
+
+The E2B dev guest kernel was built from Firecracker's reference config, which
+leaves `CONFIG_NFS_V3` unset, so `nfsvers=3` volume mounts failed. The new
+`scripts/guest-kernel-e2b.config` sets `CONFIG_NFS_V3=y` (NFSv4 stays on). Build it with
+`KERNEL_FRAGMENT=scripts/guest-kernel-e2b.config scripts/build-guest-kernel.sh`.
+
 ### `forkd pack --rootfs-zstd-level`
 
 The rootfs sidecar was always zstd -19, which suits a template packed once and

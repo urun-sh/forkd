@@ -248,6 +248,7 @@ impl Source {
     fn fetch(&self, idx: usize, why: Why, objects: &dyn Objects, stats: &Stats) -> Result<()> {
         let c = self.file.chunks[idx].expect("only stored chunks are fetched");
         let raw_len = self.file.chunk_len(self.chunk_size, idx) as usize;
+        let t0 = Instant::now();
         let mut last = None;
         for attempt in 0..FETCH_ATTEMPTS {
             if attempt > 0 {
@@ -261,7 +262,7 @@ impl Source {
                     self.cache
                         .write_all_at(&data, idx as u64 * self.chunk_size)
                         .with_context(|| format!("write {}", self.cache_path.display()))?;
-                    stats.add(why, c.len as u64);
+                    stats.add(why, c.len as u64, t0.elapsed());
                     return Ok(());
                 }
                 Err(e) => last = Some(e),
@@ -294,15 +295,26 @@ impl Source {
     }
 }
 
+/// Upper bounds, in seconds, of the chunk fetch latency histogram.
+pub const FETCH_SECONDS_BUCKETS: [f64; 8] = [0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0];
+
 #[derive(Default)]
 pub struct Stats {
     pub demand_bytes: AtomicU64,
     pub prefetch_bytes: AtomicU64,
     pub hydrate_bytes: AtomicU64,
+    pub demand_chunks: AtomicU64,
+    pub prefetch_chunks: AtomicU64,
+    pub hydrate_chunks: AtomicU64,
+    /// Fetches per latency bucket, not cumulative; the last slot is `+Inf`.
+    fetch_buckets: [AtomicU64; FETCH_SECONDS_BUCKETS.len() + 1],
+    fetch_micros: AtomicU64,
 }
 
 impl Stats {
-    fn add(&self, why: Why, n: u64) {
+    /// One chunk fetched: `n` stored bytes, `took` from the first attempt
+    /// to the chunk landing in the cache (retries included).
+    fn add(&self, why: Why, n: u64, _took: Duration) {
         match why {
             Why::Demand => &self.demand_bytes,
             Why::Prefetch => &self.prefetch_bytes,
@@ -310,6 +322,148 @@ impl Stats {
         }
         .fetch_add(n, Ordering::Relaxed);
     }
+
+    fn latency(&self) -> FetchLatency {
+        let mut seen = 0;
+        let buckets = FETCH_SECONDS_BUCKETS
+            .iter()
+            .zip(&self.fetch_buckets)
+            .map(|(&le, n)| {
+                seen += n.load(Ordering::Relaxed);
+                (le, seen)
+            })
+            .collect();
+        FetchLatency {
+            buckets,
+            count: seen + self.fetch_buckets[FETCH_SECONDS_BUCKETS.len()].load(Ordering::Relaxed),
+            sum_seconds: self.fetch_micros.load(Ordering::Relaxed) as f64 / 1e6,
+        }
+    }
+}
+
+/// Chunk fetch latency as a Prometheus histogram.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct FetchLatency {
+    /// `(upper bound in seconds, fetches at or under it)`, cumulative.
+    pub buckets: Vec<(f64, u64)>,
+    pub count: u64,
+    pub sum_seconds: f64,
+}
+
+/// Prometheus text for the served tags, appended to the daemon's `/metrics`.
+/// Labels: `tag`, and `why` (demand: a guest or disk read waited on the
+/// chunk; prefetch: the recorded list; hydrate: the background fill).
+pub fn prometheus(statuses: &[LazyStatus]) -> String {
+    use std::fmt::Write;
+    let mut o = String::new();
+    if statuses.is_empty() {
+        return o;
+    }
+    let by_why = |s: &LazyStatus| {
+        [
+            ("demand", s.demand_chunks, s.demand_bytes),
+            ("prefetch", s.prefetch_chunks, s.prefetch_bytes),
+            ("hydrate", s.hydrate_chunks, s.hydrate_bytes),
+        ]
+    };
+    o.push_str(
+        "# HELP forkd_lazy_fetched_chunks_total Chunks a lazy template fetched from the store.\n\
+         # TYPE forkd_lazy_fetched_chunks_total counter\n",
+    );
+    for s in statuses {
+        for (why, chunks, _) in by_why(s) {
+            let _ = writeln!(
+                o,
+                "forkd_lazy_fetched_chunks_total{{tag=\"{}\",why=\"{why}\"}} {chunks}",
+                s.tag
+            );
+        }
+    }
+    o.push_str(
+        "# HELP forkd_lazy_fetched_bytes_total Stored (compressed) bytes a lazy template fetched from the store.\n\
+         # TYPE forkd_lazy_fetched_bytes_total counter\n",
+    );
+    for s in statuses {
+        for (why, _, bytes) in by_why(s) {
+            let _ = writeln!(
+                o,
+                "forkd_lazy_fetched_bytes_total{{tag=\"{}\",why=\"{why}\"}} {bytes}",
+                s.tag
+            );
+        }
+    }
+    o.push_str(
+        "# HELP forkd_lazy_fetch_seconds Time to fetch one chunk into the node cache, retries included.\n\
+         # TYPE forkd_lazy_fetch_seconds histogram\n",
+    );
+    for s in statuses {
+        let h = &s.fetch_seconds;
+        for (le, n) in &h.buckets {
+            let _ = writeln!(
+                o,
+                "forkd_lazy_fetch_seconds_bucket{{tag=\"{}\",le=\"{le}\"}} {n}",
+                s.tag
+            );
+        }
+        let _ = writeln!(
+            o,
+            "forkd_lazy_fetch_seconds_bucket{{tag=\"{t}\",le=\"+Inf\"}} {c}\n\
+             forkd_lazy_fetch_seconds_sum{{tag=\"{t}\"}} {sum}\n\
+             forkd_lazy_fetch_seconds_count{{tag=\"{t}\"}} {c}",
+            t = s.tag,
+            c = h.count,
+            sum = h.sum_seconds,
+        );
+    }
+    o.push_str(
+        "# HELP forkd_lazy_hydrated_chunks Stored chunks of a lazy template already on the node.\n\
+         # TYPE forkd_lazy_hydrated_chunks gauge\n",
+    );
+    for s in statuses {
+        let _ = writeln!(
+            o,
+            "forkd_lazy_hydrated_chunks{{tag=\"{}\"}} {}",
+            s.tag, s.hydrated_chunks
+        );
+    }
+    o.push_str(
+        "# HELP forkd_lazy_stored_chunks Stored chunks of a lazy template.\n\
+         # TYPE forkd_lazy_stored_chunks gauge\n",
+    );
+    for s in statuses {
+        let _ = writeln!(
+            o,
+            "forkd_lazy_stored_chunks{{tag=\"{}\"}} {}",
+            s.tag, s.total_chunks
+        );
+    }
+    o.push_str(
+        "# HELP forkd_lazy_local 1 once every chunk of a lazy template is on the node.\n\
+         # TYPE forkd_lazy_local gauge\n",
+    );
+    for s in statuses {
+        let _ = writeln!(
+            o,
+            "forkd_lazy_local{{tag=\"{}\"}} {}",
+            s.tag,
+            u8::from(s.state == "local")
+        );
+    }
+    o.push_str(
+        "# HELP forkd_lazy_seconds_to_local Seconds from register until every chunk was on the node.\n\
+         # TYPE forkd_lazy_seconds_to_local gauge\n",
+    );
+    for s in statuses {
+        if let Some(ms) = s.local_after_ms {
+            let _ = writeln!(
+                o,
+                "forkd_lazy_seconds_to_local{{tag=\"{}\"}} {}",
+                s.tag,
+                ms as f64 / 1e3
+            );
+        }
+    }
+    o
 }
 
 /// A child's writable rootfs: reads fall through to the lazy base for every
@@ -350,6 +504,13 @@ pub struct LazyStatus {
     pub total_chunks: u64,
     pub stored_bytes: u64,
     pub registered_ms_ago: u64,
+    /// Chunks fetched per reason (the `*_bytes` fields count their bytes).
+    pub demand_chunks: u64,
+    pub prefetch_chunks: u64,
+    pub hydrate_chunks: u64,
+    pub fetch_seconds: FetchLatency,
+    /// Milliseconds from register to every chunk on the node.
+    pub local_after_ms: Option<u64>,
 }
 
 /// One served template.
@@ -369,6 +530,8 @@ pub struct LazyTag {
     /// Held while switching to plain files, and by [`LazyTag::retire`].
     switch: Mutex<()>,
     registered: Instant,
+    /// Milliseconds from register to complete; 0 until then.
+    local_ms: AtomicU64,
     /// Run once every chunk is cached (switch the tag to plain files).
     on_complete: Mutex<Option<CompletionHook>>,
 }
@@ -419,6 +582,7 @@ impl LazyTag {
             retired: AtomicBool::new(false),
             switch: Mutex::new(()),
             registered: Instant::now(),
+            local_ms: AtomicU64::new(0),
             on_complete: Mutex::new(None),
         }))
     }
@@ -481,6 +645,14 @@ impl LazyTag {
             total_chunks: total as u64,
             stored_bytes: self.sources().map(|s| s.file.stored_bytes()).sum(),
             registered_ms_ago: self.registered.elapsed().as_millis() as u64,
+            demand_chunks: self.stats.demand_chunks.load(Ordering::Relaxed),
+            prefetch_chunks: self.stats.prefetch_chunks.load(Ordering::Relaxed),
+            hydrate_chunks: self.stats.hydrate_chunks.load(Ordering::Relaxed),
+            fetch_seconds: self.stats.latency(),
+            local_after_ms: match self.local_ms.load(Ordering::Acquire) {
+                0 => None,
+                ms => Some(ms),
+            },
         }
     }
 
@@ -934,6 +1106,19 @@ impl LazyRoot {
         self.tags.lock().unwrap().get(tag).map(|s| s.tag.status())
     }
 
+    /// Every served tag's status, by tag name.
+    pub fn statuses(&self) -> Vec<LazyStatus> {
+        let mut v: Vec<_> = self
+            .tags
+            .lock()
+            .unwrap()
+            .values()
+            .map(|s| s.tag.status())
+            .collect();
+        v.sort_by(|a, b| a.tag.cmp(&b.tag));
+        v
+    }
+
     pub fn trace(&self, tag: &str) -> Option<Prefetch> {
         self.tags.lock().unwrap().get(tag).map(|s| s.tag.trace())
     }
@@ -1018,6 +1203,11 @@ impl LazyRoot {
                 hydrated_chunks: 0,
                 total_chunks: 0,
                 stored_bytes: 0,
+                demand_chunks: 0,
+                prefetch_chunks: 0,
+                hydrate_chunks: 0,
+                fetch_seconds: FetchLatency::default(),
+                local_after_ms: None,
                 registered_ms_ago: 0,
             });
         }
@@ -1509,5 +1699,48 @@ mod tests {
         tag.copy_clone_to(&c, &dst).unwrap();
         assert_eq!(objects.bytes.load(Ordering::Relaxed), before);
         assert_eq!(std::fs::read(&dst).unwrap(), want);
+    }
+
+    #[test]
+    fn status_and_metrics_count_chunk_fetches_latency_and_time_to_local() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tag, _o, _mem, _root) = fixture(dir.path());
+        // One guest fault on a cold chunk: one demand fetch, timed.
+        tag.read(Kind::Memory, 3 * CS, 4096).unwrap();
+        let s = tag.status();
+        assert_eq!(
+            (s.demand_chunks, s.prefetch_chunks, s.hydrate_chunks),
+            (1, 0, 0)
+        );
+        assert_eq!(s.fetch_seconds.count, 1);
+        assert_eq!(s.local_after_ms, None);
+        let text = prometheus(&[s]);
+        for line in [
+            "forkd_lazy_fetched_chunks_total{tag=\"t\",why=\"demand\"} 1\n",
+            "forkd_lazy_fetch_seconds_count{tag=\"t\"} 1\n",
+            "forkd_lazy_fetch_seconds_bucket{tag=\"t\",le=\"+Inf\"} 1\n",
+            "forkd_lazy_local{tag=\"t\"} 0\n",
+        ] {
+            assert!(text.contains(line), "missing {line:?} in\n{text}");
+        }
+        assert!(!text.contains("forkd_lazy_seconds_to_local{"));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        tag.start_background(Box::new(move |_t: &LazyTag| tx.send(()).unwrap()));
+        rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        let s = tag.status();
+        assert_eq!(
+            s.demand_chunks + s.prefetch_chunks + s.hydrate_chunks,
+            s.total_chunks
+        );
+        assert_eq!(s.hydrate_chunks, s.total_chunks - 1);
+        assert_eq!(s.fetch_seconds.count, s.total_chunks);
+        assert!(s.local_after_ms.is_some());
+        let text = prometheus(&[s]);
+        assert!(text.contains("forkd_lazy_local{tag=\"t\"} 1\n"), "{text}");
+        assert!(
+            text.contains("forkd_lazy_seconds_to_local{tag=\"t\"} "),
+            "{text}"
+        );
     }
 }

@@ -321,7 +321,7 @@ async fn metrics(State(s): State<SharedState>) -> impl IntoResponse {
         .orphan_firecrackers_detected
         .load(std::sync::atomic::Ordering::Relaxed);
     // Prometheus text format. Keep names stable — exporters depend on them.
-    let body = format!(
+    let mut body = format!(
         "# HELP forkd_snapshots_total Number of snapshots known to the controller.\n\
          # TYPE forkd_snapshots_total gauge\n\
          forkd_snapshots_total {snap_count}\n\
@@ -341,6 +341,8 @@ async fn metrics(State(s): State<SharedState>) -> impl IntoResponse {
          # TYPE forkd_build_info gauge\n\
          forkd_build_info{{version=\"{BUILD_VERSION}\"}} 1\n"
     );
+    #[cfg(target_os = "linux")]
+    body.push_str(&forkd_lazy::serve::prometheus(&s.lazy.statuses()));
     (
         StatusCode::OK,
         [("content-type", "text/plain; version=0.0.4")],

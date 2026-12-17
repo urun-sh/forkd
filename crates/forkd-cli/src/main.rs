@@ -524,6 +524,12 @@ enum Cmd {
         /// reads v3 restores it.
         #[arg(long)]
         rootfs_delta: bool,
+        /// With --rootfs-delta, also ship the memory image as the pages
+        /// that differ from that template's memory (pack format v4), when
+        /// the snapshot recorded its memory digest. Only a forkd that reads
+        /// v4 restores it.
+        #[arg(long, requires = "rootfs_delta")]
+        memory_delta: bool,
     },
     /// Unpack a `.forkd-snapshot.tar.zst` into a local snapshot tag.
     ///
@@ -1033,6 +1039,7 @@ fn main() -> Result<()> {
             base_image,
             rootfs_zstd_level,
             rootfs_delta,
+            memory_delta,
         } => pack_cmd(
             tag,
             out,
@@ -1040,6 +1047,7 @@ fn main() -> Result<()> {
             base_image,
             rootfs_zstd_level,
             rootfs_delta,
+            memory_delta,
         ),
         Cmd::Unpack { path, tag, force } => unpack_cmd(path, tag, force),
         Cmd::LazyPack {
@@ -1241,6 +1249,7 @@ fn pack_cmd(
     base_image: Option<String>,
     rootfs_zstd_level: i32,
     rootfs_delta: bool,
+    memory_delta: bool,
 ) -> Result<()> {
     validate_tag(&tag)?;
     let snap_dir = snapshot_dir(&tag);
@@ -1264,20 +1273,23 @@ fn pack_cmd(
     eprintln!("==> packing snapshot '{tag}' → {}", out_path.display());
     let t = Instant::now();
     let delta = if rootfs_delta {
-        rootfs_delta_base(&snap_dir)
+        delta_base(&snap_dir, memory_delta)
     } else {
         None
     };
     let manifest = match &delta {
-        Some((base, base_rootfs)) => hub::pack_with_rootfs_delta(
+        Some((base, base_rootfs, base_memory)) => hub::pack_with_delta(
             &tag,
             description,
             base_image,
             &snap_dir,
             &out_path,
             rootfs_zstd_level,
-            base,
-            base_rootfs,
+            &hub::DeltaBase {
+                base,
+                rootfs: base_rootfs,
+                memory: base_memory.as_deref(),
+            },
         )?,
         None => hub::pack(
             &tag,
@@ -1323,11 +1335,14 @@ fn pack_cmd(
 }
 
 /// The template a snapshot's rootfs can ship as a delta against, with this
-/// node's complete local copy of it. `None` (and the whole rootfs ships)
-/// when the snapshot records no template or the node cannot serve it.
-fn rootfs_delta_base(
+/// node's complete local copies of its rootfs and (with `memory`) its memory
+/// image. `None` (and the whole rootfs ships) when the snapshot records no
+/// template or the node cannot serve it; no memory base (and the whole
+/// memory image ships) when its memory cannot be matched.
+fn delta_base(
     snap_dir: &std::path::Path,
-) -> Option<(forkd_lazy::delta::RootfsBase, PathBuf)> {
+    memory: bool,
+) -> Option<(forkd_lazy::delta::RootfsBase, PathBuf, Option<PathBuf>)> {
     let Some(base) = forkd_lazy::delta::read_base(snap_dir) else {
         eprintln!(
             "⚠ {} records no lazy template; packing the whole rootfs",
@@ -1336,13 +1351,25 @@ fn rootfs_delta_base(
         return None;
     };
     let snapshot_root = snap_dir.parent().unwrap_or(snap_dir);
-    match forkd_lazy::delta::base_rootfs(snapshot_root, &base) {
-        Ok(path) => Some((base, path)),
+    let rootfs = match forkd_lazy::delta::base_rootfs(snapshot_root, &base) {
+        Ok(path) => path,
         Err(e) => {
             eprintln!("⚠ {e:#}; packing the whole rootfs");
-            None
+            return None;
         }
-    }
+    };
+    let memory = if memory {
+        match forkd_lazy::delta::base_memory(snapshot_root, &base) {
+            Ok(path) => Some(path),
+            Err(e) => {
+                eprintln!("⚠ {e:#}; packing the whole memory image");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    Some((base, rootfs, memory))
 }
 
 fn lazy_pack_cmd(
@@ -1719,26 +1746,30 @@ fn unpack_into(
     std::fs::create_dir_all(dest.parent().unwrap()).ok();
     std::fs::rename(tmp, &dest)
         .with_context(|| format!("move {} → {}", tmp.display(), dest.display()))?;
+    // A tag with no disk or memory must not survive a failed rebuild.
+    if let Err(e) = satisfy_deltas(&manifest, &dest) {
+        let _ = std::fs::remove_dir_all(&dest);
+        return Err(e);
+    }
     // The staging-dir paths hub::unpack wrote into snapshot.json went
     // stale with the rename — point them at the final location.
     hub::rewrite_snapshot_paths(&dest)?;
-    if let Some(delta) = &manifest.rootfs_delta {
-        // A tag with no disk must not survive a failed rebuild.
-        if let Err(e) = satisfy_rootfs_delta(delta, &dest) {
-            let _ = std::fs::remove_dir_all(&dest);
-            return Err(e);
-        }
-    }
     eprintln!("✓ unpacked tag '{final_tag}' at {}", dest.display());
     eprintln!("  next: forkd fork --tag {final_tag} -n <N>");
     Ok((dest, rootfs))
 }
 
-/// v3: rebuild a delta pack's rootfs at its vmstate-frozen path from this
-/// node's copy of the template it was taken against, then record that
-/// template in the snapshot dir so the next pause of its children deltas
-/// against it too.
-fn satisfy_rootfs_delta(delta: &hub::RootfsDeltaRef, snap_dir: &std::path::Path) -> Result<()> {
+/// v3/v4: rebuild a delta pack's rootfs at its vmstate-frozen path (and
+/// its `memory.bin`) from this node's copy of the template it was taken
+/// against, then record that template in the snapshot dir so the next
+/// pause of its children deltas against it too.
+fn satisfy_deltas(manifest: &hub::Manifest, snap_dir: &std::path::Path) -> Result<()> {
+    let Some(delta) = &manifest.rootfs_delta else {
+        if manifest.memory_delta.is_some() {
+            bail!("pack ships a memory delta but names no template");
+        }
+        return Ok(());
+    };
     let dst = validate_rootfs_target_path(&delta.target_path, snap_dir)?;
     let snapshot_root = snap_dir.parent().unwrap_or(snap_dir);
     let base_rootfs = forkd_lazy::delta::base_rootfs(snapshot_root, &delta.base)?;
@@ -1749,14 +1780,27 @@ fn satisfy_rootfs_delta(delta: &hub::RootfsDeltaRef, snap_dir: &std::path::Path)
         delta.base.tag
     );
     let t = Instant::now();
-    hub::place_rootfs_delta(&file, delta, &base_rootfs, &dst)?;
+    hub::place_delta(&file, delta.size, &base_rootfs, &dst)?;
     std::fs::remove_file(&file).with_context(|| format!("remove {}", file.display()))?;
-    forkd_lazy::delta::write_base(snap_dir, &delta.base)?;
     eprintln!(
         "✓ rootfs ready at {} in {:.1}s",
         dst.display(),
         t.elapsed().as_secs_f64()
     );
+    if let Some(memory) = &manifest.memory_delta {
+        let base_memory = forkd_lazy::delta::base_memory(snapshot_root, &delta.base)?;
+        let file = snap_dir.join(hub::MEMORY_DELTA_FILE);
+        let dst = snap_dir.join("memory.bin");
+        let t = Instant::now();
+        hub::place_delta(&file, memory.size, &base_memory, &dst)?;
+        std::fs::remove_file(&file).with_context(|| format!("remove {}", file.display()))?;
+        eprintln!(
+            "✓ memory ready at {} in {:.1}s",
+            dst.display(),
+            t.elapsed().as_secs_f64()
+        );
+    }
+    forkd_lazy::delta::write_base(snap_dir, &delta.base)?;
     Ok(())
 }
 

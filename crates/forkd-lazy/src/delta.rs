@@ -38,13 +38,18 @@ const END: u64 = u64::MAX;
 /// Beside a snapshot's files: the template its rootfs deltas against.
 pub const BASE_FILE: &str = "rootfs-base.json";
 
-/// The template a rootfs delta is taken against.
+/// The template a rootfs (and memory) delta is taken against.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RootfsBase {
     /// Lazily served template tag.
     pub tag: String,
     /// [`crate::LazyManifest::rootfs_digest`] of the template's manifest.
     pub digest: String,
+    /// [`crate::LazyManifest::memory_digest`] of the template's manifest.
+    /// `None` in a base recorded before memory deltas: its packs ship the
+    /// whole memory image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_digest: Option<String>,
 }
 
 /// Where a daemon whose snapshots live in `snapshot_root` keeps its lazy
@@ -60,10 +65,11 @@ pub fn lazy_root_of(snapshot_root: &Path) -> PathBuf {
 pub fn base_of_source(snapshot_root: &Path, source_tag: &str) -> Option<RootfsBase> {
     let manifest = lazy_root_of(snapshot_root).join(source_tag).join(MANIFEST);
     if manifest.exists() {
-        let digest = read_manifest(&manifest).ok()?.rootfs_digest()?;
+        let m = read_manifest(&manifest).ok()?;
         return Some(RootfsBase {
             tag: source_tag.to_string(),
-            digest,
+            digest: m.rootfs_digest()?,
+            memory_digest: Some(m.memory_digest()),
         });
     }
     read_base(&snapshot_root.join(source_tag))
@@ -85,6 +91,33 @@ pub fn write_base(snap_dir: &Path, base: &RootfsBase) -> Result<()> {
 /// template is not registered here, still has chunks in the store, or
 /// serves other bytes than the delta was taken against (its digest moved).
 pub fn base_rootfs(snapshot_root: &Path, base: &RootfsBase) -> Result<PathBuf> {
+    base_cache(snapshot_root, base, "rootfs.ext4", |_| Ok(()))
+}
+
+/// This node's complete local copy of `base`'s memory image, on the terms
+/// of [`base_rootfs`] plus a matching memory digest.
+pub fn base_memory(snapshot_root: &Path, base: &RootfsBase) -> Result<PathBuf> {
+    let Some(want) = &base.memory_digest else {
+        bail!("base '{}' records no memory digest", base.tag);
+    };
+    base_cache(snapshot_root, base, "memory.bin", |m| {
+        let have = m.memory_digest();
+        if &have != want {
+            bail!(
+                "base '{}' serves memory digest {have}; the delta was taken against {want}",
+                base.tag
+            );
+        }
+        Ok(())
+    })
+}
+
+fn base_cache(
+    snapshot_root: &Path,
+    base: &RootfsBase,
+    name: &str,
+    check: impl FnOnce(&crate::LazyManifest) -> Result<()>,
+) -> Result<PathBuf> {
     let dir = lazy_root_of(snapshot_root).join(&base.tag);
     let m = read_manifest(&dir.join(MANIFEST)).with_context(|| {
         format!(
@@ -101,13 +134,14 @@ pub fn base_rootfs(snapshot_root: &Path, base: &RootfsBase) -> Result<PathBuf> {
         ),
         None => bail!("rootfs base '{}' has no rootfs", base.tag),
     }
+    check(&m)?;
     if !dir.join("complete").exists() {
         bail!(
             "rootfs base '{}' still has chunks in the store; wait for it to hydrate",
             base.tag
         );
     }
-    Ok(dir.join("cache").join("rootfs.ext4"))
+    Ok(dir.join("cache").join(name))
 }
 
 /// What [`write_delta`] found.
@@ -607,8 +641,39 @@ mod engine {
             let missing = RootfsBase {
                 tag: "gone".into(),
                 digest: moved.digest,
+                memory_digest: None,
             };
             assert!(base_rootfs(&snaps, &missing).is_err());
+        }
+
+        #[test]
+        fn the_base_memory_is_refused_when_its_memory_moved_or_was_never_recorded() {
+            let td = tempfile::tempdir().unwrap();
+            let snaps = td.path().join("snapshots");
+            let m = manifest("omarchy", ChunkRef { offset: 0, len: 10 });
+            let dir = served(td.path(), &m, true);
+            let base = base_of_source(&snaps, "omarchy").unwrap();
+            assert_eq!(
+                base_memory(&snaps, &base).unwrap(),
+                dir.join("cache").join("memory.bin")
+            );
+
+            // The template re-snapshotted: same disk, other memory.
+            let mut resnap = m.clone();
+            resnap.memory.chunks = vec![Some(ChunkRef { offset: 0, len: 7 })];
+            served(td.path(), &resnap, true);
+            assert_eq!(
+                base_rootfs(&snaps, &base).unwrap(),
+                dir.join("cache").join("rootfs.ext4")
+            );
+            let err = base_memory(&snaps, &base).unwrap_err();
+            assert!(format!("{err:#}").contains("memory digest"), "{err:#}");
+
+            let old = RootfsBase {
+                memory_digest: None,
+                ..base_of_source(&snaps, "omarchy").unwrap()
+            };
+            assert!(base_memory(&snaps, &old).is_err());
         }
     }
 }

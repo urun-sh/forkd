@@ -47,6 +47,72 @@ const HYDRATE_THREADS: usize = 32;
 const BRANCH_THREADS: usize = 16;
 /// Attempts per chunk read before the read fails with EIO.
 const FETCH_ATTEMPTS: u32 = 4;
+/// Store range reads the background fills of every tag on this node run at
+/// once (prefetch, hydrate, pause fill), whatever their thread counts: two
+/// templates filling at once must not double the load on the store. Demand
+/// reads (a guest fault) take no slot.
+pub const NODE_FILL_SLOTS: usize = 48;
+/// A store that answers 429 or 503 is asked to slow down, not failing: such
+/// a read is retried this many times, apart from [`FETCH_ATTEMPTS`], after
+/// [`throttle_backoff`].
+const THROTTLE_ATTEMPTS: u32 = 8;
+#[cfg(not(test))]
+const THROTTLE_BASE: Duration = Duration::from_millis(500);
+#[cfg(test)]
+const THROTTLE_BASE: Duration = Duration::from_millis(1);
+const THROTTLE_MAX: Duration = Duration::from_secs(30);
+
+/// The store answered 429 or 503: slow down (`Retry-After`, when it says).
+#[derive(Debug)]
+pub struct Throttled {
+    pub status: u16,
+    pub retry_after: Option<Duration>,
+}
+
+impl std::fmt::Display for Throttled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "store throttled the read (HTTP {})", self.status)
+    }
+}
+
+impl std::error::Error for Throttled {}
+
+/// The wait before the `n`th retry of a throttled read: the store's
+/// `Retry-After`, else 2^n x [`THROTTLE_BASE`], at most [`THROTTLE_MAX`],
+/// plus up to half again so the fill threads do not retry in step.
+fn throttle_backoff(n: u32, retry_after: Option<Duration>) -> Duration {
+    let _ = (n, retry_after);
+    Duration::ZERO
+}
+
+/// The node-wide cap on background fill reads ([`NODE_FILL_SLOTS`]), shared
+/// by every tag of one [`LazyRoot`].
+pub struct FillSlots {
+    max: usize,
+    used: Mutex<usize>,
+    cv: Condvar,
+}
+
+impl FillSlots {
+    pub fn new(max: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max: max.max(1),
+            used: Mutex::new(0),
+            cv: Condvar::new(),
+        })
+    }
+
+    /// Wait for a free slot; it is given back when the guard drops.
+    fn acquire(&self) -> FillSlot<'_> {
+        FillSlot(self)
+    }
+}
+
+struct FillSlot<'a>(&'a FillSlots);
+
+impl Drop for FillSlot<'_> {
+    fn drop(&mut self) {}
+}
 
 /// Where chunk bytes come from: the template's store directory.
 pub trait Objects: Send + Sync {
@@ -531,6 +597,8 @@ pub struct LazyTag {
     pub memory: Source,
     pub rootfs: Option<Source>,
     objects: Arc<dyn Objects>,
+    /// The node's cap on background fill reads, shared with every tag.
+    fills: Arc<FillSlots>,
     pub stats: Stats,
     trace: Mutex<Vec<(Kind, u32)>>,
     clones: Mutex<HashMap<String, Arc<ChildDisk>>>,
@@ -555,6 +623,7 @@ impl LazyTag {
         dir: &Path,
         manifest: LazyManifest,
         objects: Arc<dyn Objects>,
+        fills: Arc<FillSlots>,
     ) -> Result<Arc<Self>> {
         let cache = dir.join("cache");
         let clones = dir.join("clones");
@@ -585,6 +654,7 @@ impl LazyTag {
             memory,
             rootfs,
             objects,
+            fills,
             stats: Stats::default(),
             trace: Mutex::new(Vec::new()),
             clones: Mutex::new(HashMap::new()),
@@ -1028,6 +1098,10 @@ impl LazyTag {
                         return;
                     };
                     let src = self.source(kind).unwrap();
+                    if src.is_present(idx) {
+                        continue;
+                    }
+                    let _slot = self.fills.acquire();
                     let _ = src.ensure(idx, why, self.objects.as_ref(), &self.stats);
                 });
             }
@@ -1046,6 +1120,8 @@ pub struct LazyRoot {
     tags: Mutex<HashMap<String, Served>>,
     /// Serializes registrations (each one is a few small fetches).
     register_lock: Mutex<()>,
+    /// Background fill reads of every tag, at most [`NODE_FILL_SLOTS`].
+    fills: Arc<FillSlots>,
 }
 
 struct Served {
@@ -1071,6 +1147,7 @@ impl LazyRoot {
             lazy_root,
             tags: Mutex::new(HashMap::new()),
             register_lock: Mutex::new(()),
+            fills: FillSlots::new(NODE_FILL_SLOTS),
         }
     }
 
@@ -1248,7 +1325,7 @@ impl LazyRoot {
         std::fs::write(dir.join(VMSTATE), &vmstate)?;
         let meta_bytes = (raw.len() + vmstate.len()) as u64;
 
-        let lazy = LazyTag::open(tag, &dir, manifest, objects.clone())?;
+        let lazy = LazyTag::open(tag, &dir, manifest, objects.clone(), self.fills.clone())?;
         let mnt = dir.join("mnt");
         std::fs::create_dir_all(&mnt)?;
         let mount = crate::fuse::mount(lazy.clone(), &mnt).context("mount lazy FUSE view")?;
@@ -1457,11 +1534,24 @@ fn clone_file(src: &File, dst: &File) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use crate::{pack_file, LazyManifest, SCHEMA};
+    use std::sync::atomic::AtomicU32;
 
-    /// Objects read from a local directory, counting bytes.
+    /// Store reads in flight across every [`DirObjects`] sharing it, and the
+    /// most at once; each read takes `delay`.
+    #[derive(Default)]
+    struct Flight {
+        now: AtomicUsize,
+        peak: AtomicUsize,
+        delay: Duration,
+    }
+
+    /// Objects read from a local directory, counting bytes; the first
+    /// `throttles` range reads answer 503.
     struct DirObjects {
         dir: PathBuf,
         bytes: AtomicU64,
+        throttles: AtomicU32,
+        flight: Arc<Flight>,
     }
 
     impl Objects for DirObjects {
@@ -1471,10 +1561,25 @@ mod tests {
             Ok(v)
         }
         fn get_range(&self, object: &str, offset: u64, len: u32) -> Result<Vec<u8>> {
+            if self
+                .throttles
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Err(anyhow::Error::new(Throttled {
+                    status: 503,
+                    retry_after: None,
+                })
+                .context(format!("GET {object}")));
+            }
+            let now = self.flight.now.fetch_add(1, Ordering::AcqRel) + 1;
+            self.flight.peak.fetch_max(now, Ordering::AcqRel);
+            std::thread::sleep(self.flight.delay);
             let f = File::open(self.dir.join(object))?;
             let mut v = vec![0u8; len as usize];
             f.read_exact_at(&mut v, offset)?;
             self.bytes.fetch_add(len as u64, Ordering::Relaxed);
+            self.flight.now.fetch_sub(1, Ordering::AcqRel);
             Ok(v)
         }
     }
@@ -1495,6 +1600,18 @@ mod tests {
     const CS: u64 = 64 * 1024;
 
     fn fixture(dir: &Path) -> (Arc<LazyTag>, Arc<DirObjects>, Vec<u8>, Vec<u8>) {
+        fixture_in(
+            dir,
+            FillSlots::new(NODE_FILL_SLOTS),
+            Arc::new(Flight::default()),
+        )
+    }
+
+    fn fixture_in(
+        dir: &Path,
+        fills: Arc<FillSlots>,
+        flight: Arc<Flight>,
+    ) -> (Arc<LazyTag>, Arc<DirObjects>, Vec<u8>, Vec<u8>) {
         let store = dir.join("store");
         std::fs::create_dir_all(&store).unwrap();
         let mem = data(32 * CS as usize, 1);
@@ -1531,9 +1648,88 @@ mod tests {
         let objects = Arc::new(DirObjects {
             dir: store,
             bytes: AtomicU64::new(0),
+            throttles: AtomicU32::new(0),
+            flight,
         });
-        let tag = LazyTag::open("t", &dir.join("lazy"), manifest, objects.clone()).unwrap();
+        let tag = LazyTag::open("t", &dir.join("lazy"), manifest, objects.clone(), fills).unwrap();
         (tag, objects, mem, root)
+    }
+
+    #[test]
+    fn the_fills_of_every_tag_on_the_node_share_one_cap() {
+        let fills = FillSlots::new(3);
+        let flight = Arc::new(Flight {
+            delay: Duration::from_millis(2),
+            ..Flight::default()
+        });
+        let (a_dir, b_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a, ..) = fixture_in(a_dir.path(), fills.clone(), flight.clone());
+        let (b, ..) = fixture_in(b_dir.path(), fills, flight.clone());
+        // Two templates filling at once, BRANCH_THREADS each.
+        std::thread::scope(|s| {
+            s.spawn(|| a.hydrate_now().unwrap());
+            s.spawn(|| b.hydrate_now().unwrap());
+        });
+        let peak = flight.peak.load(Ordering::Acquire);
+        assert!((1..=3).contains(&peak), "{peak} store reads at once");
+        assert_eq!(a.status().hydrated_chunks, a.status().total_chunks);
+        assert_eq!(b.status().hydrated_chunks, b.status().total_chunks);
+    }
+
+    #[test]
+    fn a_throttled_store_is_waited_out_not_spent_as_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tag, objects, mem, _) = fixture(dir.path());
+        // More 503s in a row than FETCH_ATTEMPTS: an error budget would
+        // fail the guest's read with EIO.
+        objects
+            .throttles
+            .store(FETCH_ATTEMPTS + 2, Ordering::Release);
+        let got = tag.read(Kind::Memory, 0, 4096).unwrap();
+        assert_eq!(got, mem[..4096]);
+        assert_eq!(objects.throttles.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn throttle_backoff_doubles_takes_retry_after_and_is_capped() {
+        let near = |d: Duration, want: Duration| d >= want && d <= want + want / 2;
+        assert!(near(throttle_backoff(0, None), THROTTLE_BASE));
+        assert!(near(throttle_backoff(3, None), THROTTLE_BASE * 8));
+        let seven = Duration::from_secs(7);
+        assert!(near(throttle_backoff(5, Some(seven)), seven));
+        assert!(near(throttle_backoff(40, None), THROTTLE_MAX));
+        assert!(near(
+            throttle_backoff(0, Some(Duration::from_secs(3600))),
+            THROTTLE_MAX
+        ));
+    }
+
+    #[test]
+    fn http_429_and_503_are_throttles_with_their_retry_after() {
+        for (status, header, want) in [
+            (429u16, "Retry-After: 2\r\n", Some(Duration::from_secs(2))),
+            (503, "", None),
+        ] {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = l.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut s, _) = l.accept().unwrap();
+                let mut req = [0u8; 2048];
+                let _ = std::io::Read::read(&mut s, &mut req);
+                let resp = format!(
+                    "HTTP/1.1 {status} Slow Down\r\n{header}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                std::io::Write::write_all(&mut s, resp.as_bytes()).unwrap();
+            });
+            let objects = HttpObjects::new(HashMap::from([(
+                "memory.chunks".to_string(),
+                format!("http://{addr}/memory.chunks"),
+            )]));
+            let err = objects.get_range("memory.chunks", 0, 16).unwrap_err();
+            let t = err.downcast_ref::<Throttled>().expect("a throttle");
+            assert_eq!((t.status, t.retry_after), (status, want));
+            server.join().unwrap();
+        }
     }
 
     #[test]

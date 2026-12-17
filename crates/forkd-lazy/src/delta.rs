@@ -1,18 +1,14 @@
-//! Rootfs deltas against a lazily served template.
+//! Rootfs deltas against a lazily served template, taken at pack time
+//! (pack format v3).
 //!
 //! A sandbox's disk is its template's rootfs plus what the guest wrote. A
-//! pause that ships the whole disk re-sends the template every time (7.9 of
-//! the 8.3 GB of a measured Omarchy pause). A delta ships only the 4 KiB
-//! blocks that differ from the template, and names the template by tag and
-//! by [`LazyManifest::rootfs_digest`]; the restoring node rebuilds the disk
-//! as a reflink of its local copy of the template plus the delta.
+//! v3 pack ships only the 4 KiB blocks that differ from the template, and
+//! names the template by tag and digest; the restoring node rebuilds the
+//! disk as a reflink of its local copy of the template plus the delta.
 //!
-//! The delta is always taken against the template, never against the last
-//! pause, so a restore needs one base and one delta, never a chain:
-//!
-//! - a branch of a child of lazily served tag `T` records base `T`;
-//! - a tag restored from a delta pack keeps that base in
-//!   [`BASE_FILE`], and a branch of its child inherits it.
+//! `forkd pack` no longer writes v3 (a lazy child's pause records its own
+//! delta, `forkd_vmm::rootfs_delta`, shipped as pack format v4); this module
+//! keeps v3 packs written by v0.5.3-urun.10 restorable.
 //!
 //! Stream format (one zstd frame with its checksum on):
 //!
@@ -35,9 +31,6 @@ const WINDOW: u64 = 1 << 20;
 const MAGIC: &[u8; 8] = b"FKDRDL01";
 const END: u64 = u64::MAX;
 
-/// Beside a snapshot's files: the template its rootfs deltas against.
-pub const BASE_FILE: &str = "rootfs-base.json";
-
 /// The template a rootfs delta is taken against.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RootfsBase {
@@ -52,33 +45,6 @@ pub struct RootfsBase {
 /// disks).
 pub fn lazy_root_of(snapshot_root: &Path) -> PathBuf {
     snapshot_root.parent().unwrap_or(snapshot_root).join("lazy")
-}
-
-/// The base a branch of a child spawned from `source_tag` deltas against:
-/// the tag itself when it is served lazily, else the base the tag was
-/// restored onto. `None` when the tag's rootfs has no lazy template under it.
-pub fn base_of_source(snapshot_root: &Path, source_tag: &str) -> Option<RootfsBase> {
-    let manifest = lazy_root_of(snapshot_root).join(source_tag).join(MANIFEST);
-    if manifest.exists() {
-        let digest = read_manifest(&manifest).ok()?.rootfs_digest()?;
-        return Some(RootfsBase {
-            tag: source_tag.to_string(),
-            digest,
-        });
-    }
-    read_base(&snapshot_root.join(source_tag))
-}
-
-/// The base recorded in a snapshot dir, if any.
-pub fn read_base(snap_dir: &Path) -> Option<RootfsBase> {
-    let raw = std::fs::read(snap_dir.join(BASE_FILE)).ok()?;
-    serde_json::from_slice(&raw).ok()
-}
-
-pub fn write_base(snap_dir: &Path, base: &RootfsBase) -> Result<()> {
-    let path = snap_dir.join(BASE_FILE);
-    std::fs::write(&path, serde_json::to_vec_pretty(base)?)
-        .with_context(|| format!("write {}", path.display()))
 }
 
 /// This node's complete local copy of `base`'s rootfs. Refuses when the
@@ -528,11 +494,13 @@ mod engine {
                     object: "memory.chunks".into(),
                     size: 4 * MIB,
                     chunks: vec![None],
+                    sha256: None,
                 },
                 rootfs: Some(LazyFile {
                     object: "rootfs.chunks".into(),
                     size: 4 * MIB,
                     chunks: vec![Some(chunk)],
+                    sha256: None,
                 }),
                 prefetch: Prefetch::default(),
             }
@@ -561,30 +529,15 @@ mod engine {
         }
 
         #[test]
-        fn a_branch_deltas_against_its_lazy_tag_or_the_base_its_tag_was_restored_onto() {
-            let td = tempfile::tempdir().unwrap();
-            let snaps = td.path().join("snapshots");
-            let m = manifest("omarchy", ChunkRef { offset: 0, len: 10 });
-            served(td.path(), &m, true);
-            let base = base_of_source(&snaps, "omarchy").unwrap();
-            assert_eq!(base.tag, "omarchy");
-            assert_eq!(Some(base.digest.clone()), m.rootfs_digest());
-
-            let restored = snaps.join("rst-abc");
-            std::fs::create_dir_all(&restored).unwrap();
-            write_base(&restored, &base).unwrap();
-            assert_eq!(base_of_source(&snaps, "rst-abc"), Some(base));
-            std::fs::create_dir_all(snaps.join("plain")).unwrap();
-            assert_eq!(base_of_source(&snaps, "plain"), None);
-        }
-
-        #[test]
         fn the_base_rootfs_is_refused_when_its_digest_moved_or_it_is_not_hydrated() {
             let td = tempfile::tempdir().unwrap();
             let snaps = td.path().join("snapshots");
             let m = manifest("omarchy", ChunkRef { offset: 0, len: 10 });
             let dir = served(td.path(), &m, false);
-            let base = base_of_source(&snaps, "omarchy").unwrap();
+            let base = RootfsBase {
+                tag: "omarchy".into(),
+                digest: m.rootfs_digest().unwrap(),
+            };
             let err = base_rootfs(&snaps, &base).unwrap_err();
             assert!(format!("{err:#}").contains("hydrate"), "{err:#}");
 

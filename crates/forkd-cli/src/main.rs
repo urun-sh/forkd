@@ -517,13 +517,6 @@ enum Cmd {
             value_parser = clap::value_parser!(i32).range(1..=22)
         )]
         rootfs_zstd_level: i32,
-        /// Ship the rootfs as the blocks that differ from the lazily served
-        /// template the snapshot was born from (pack format v3), when the
-        /// snapshot records that template and this node holds it whole.
-        /// Otherwise the whole rootfs ships as a sidecar. Only a forkd that
-        /// reads v3 restores it.
-        #[arg(long)]
-        rootfs_delta: bool,
     },
     /// Unpack a `.forkd-snapshot.tar.zst` into a local snapshot tag.
     ///
@@ -1032,15 +1025,7 @@ fn main() -> Result<()> {
             description,
             base_image,
             rootfs_zstd_level,
-            rootfs_delta,
-        } => pack_cmd(
-            tag,
-            out,
-            description,
-            base_image,
-            rootfs_zstd_level,
-            rootfs_delta,
-        ),
+        } => pack_cmd(tag, out, description, base_image, rootfs_zstd_level),
         Cmd::Unpack { path, tag, force } => unpack_cmd(path, tag, force),
         Cmd::LazyPack {
             tag,
@@ -1240,7 +1225,6 @@ fn pack_cmd(
     description: Option<String>,
     base_image: Option<String>,
     rootfs_zstd_level: i32,
-    rootfs_delta: bool,
 ) -> Result<()> {
     validate_tag(&tag)?;
     let snap_dir = snapshot_dir(&tag);
@@ -1263,31 +1247,14 @@ fn pack_cmd(
 
     eprintln!("==> packing snapshot '{tag}' → {}", out_path.display());
     let t = Instant::now();
-    let delta = if rootfs_delta {
-        rootfs_delta_base(&snap_dir)
-    } else {
-        None
-    };
-    let manifest = match &delta {
-        Some((base, base_rootfs)) => hub::pack_with_rootfs_delta(
-            &tag,
-            description,
-            base_image,
-            &snap_dir,
-            &out_path,
-            rootfs_zstd_level,
-            base,
-            base_rootfs,
-        )?,
-        None => hub::pack(
-            &tag,
-            description,
-            base_image,
-            &snap_dir,
-            &out_path,
-            rootfs_zstd_level,
-        )?,
-    };
+    let manifest = hub::pack(
+        &tag,
+        description,
+        base_image,
+        &snap_dir,
+        &out_path,
+        rootfs_zstd_level,
+    )?;
     let written = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
     // v0.5: chain (v2) packs declare files under `chain[].files` rather
     // than the top-level `files`. Sum both so the compression-ratio
@@ -1322,29 +1289,6 @@ fn pack_cmd(
     Ok(())
 }
 
-/// The template a snapshot's rootfs can ship as a delta against, with this
-/// node's complete local copy of it. `None` (and the whole rootfs ships)
-/// when the snapshot records no template or the node cannot serve it.
-fn rootfs_delta_base(
-    snap_dir: &std::path::Path,
-) -> Option<(forkd_lazy::delta::RootfsBase, PathBuf)> {
-    let Some(base) = forkd_lazy::delta::read_base(snap_dir) else {
-        eprintln!(
-            "⚠ {} records no lazy template; packing the whole rootfs",
-            snap_dir.display()
-        );
-        return None;
-    };
-    let snapshot_root = snap_dir.parent().unwrap_or(snap_dir);
-    match forkd_lazy::delta::base_rootfs(snapshot_root, &base) {
-        Ok(path) => Some((base, path)),
-        Err(e) => {
-            eprintln!("⚠ {e:#}; packing the whole rootfs");
-            None
-        }
-    }
-}
-
 fn lazy_pack_cmd(
     tag: Option<String>,
     pack: Option<PathBuf>,
@@ -1365,6 +1309,16 @@ fn lazy_pack_cmd(
             }
             if !snap.volumes.is_empty() {
                 bail!("'{tag}' has volumes; a lazy template serves only memory and rootfs");
+            }
+            if snap
+                .rootfs
+                .as_deref()
+                .is_some_and(|r| forkd_vmm::rootfs_delta::json_path(r).exists())
+            {
+                bail!(
+                    "'{tag}' is a lazy template child's snapshot: its rootfs is a delta over \
+                     its template, so it cannot be lazy-packed on its own"
+                );
             }
             eprintln!("==> lazy-packing '{tag}' → {}", out.display());
             forkd_lazy::pack_snapshot(
@@ -1729,15 +1683,14 @@ fn unpack_into(
             return Err(e);
         }
     }
+    place_rootfs_delta(&dest)?;
     eprintln!("✓ unpacked tag '{final_tag}' at {}", dest.display());
     eprintln!("  next: forkd fork --tag {final_tag} -n <N>");
     Ok((dest, rootfs))
 }
 
-/// v3: rebuild a delta pack's rootfs at its vmstate-frozen path from this
-/// node's copy of the template it was taken against, then record that
-/// template in the snapshot dir so the next pause of its children deltas
-/// against it too.
+/// v3 (read only): rebuild a pack-time delta's rootfs at its vmstate-frozen
+/// path from this node's copy of the template it was taken against.
 fn satisfy_rootfs_delta(delta: &hub::RootfsDeltaRef, snap_dir: &std::path::Path) -> Result<()> {
     let dst = validate_rootfs_target_path(&delta.target_path, snap_dir)?;
     let snapshot_root = snap_dir.parent().unwrap_or(snap_dir);
@@ -1751,11 +1704,73 @@ fn satisfy_rootfs_delta(delta: &hub::RootfsDeltaRef, snap_dir: &std::path::Path)
     let t = Instant::now();
     hub::place_rootfs_delta(&file, delta, &base_rootfs, &dst)?;
     std::fs::remove_file(&file).with_context(|| format!("remove {}", file.display()))?;
-    forkd_lazy::delta::write_base(snap_dir, &delta.base)?;
     eprintln!(
         "✓ rootfs ready at {} in {:.1}s",
         dst.display(),
         t.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+/// Item 4314: the pack of a lazy template child's snapshot carries its rootfs
+/// as a delta over the template (`forkd_vmm::rootfs_delta`), not a sidecar.
+/// Put the delta where the vmstate's rootfs path is. That path itself is left
+/// for the restore, which links it to the node's own copy of the template,
+/// found by the delta's digest: nothing here trusts a path from the pack.
+fn place_rootfs_delta(dest: &std::path::Path) -> Result<()> {
+    use forkd_vmm::rootfs_delta::{data_path, json_path, RootfsDelta};
+    let Ok(raw) = std::fs::read(dest.join("snapshot.json")) else {
+        return Ok(());
+    };
+    let meta: serde_json::Value =
+        serde_json::from_slice(&raw).context("parse unpacked snapshot.json")?;
+    let Some(recorded) = meta["rootfs"].as_str() else {
+        return Ok(());
+    };
+    let Some(name) = std::path::Path::new(recorded).file_name() else {
+        return Ok(());
+    };
+    let local = dest.join(name);
+    let Some(delta) = RootfsDelta::beside(&local)? else {
+        return Ok(());
+    };
+    let target = validate_rootfs_target_path(recorded, dest)?;
+    if target != local {
+        // Unpacked under another tag or data dir than the packer's: the
+        // delta goes where the vmstate's rootfs path is.
+        if std::fs::symlink_metadata(&target).is_ok() {
+            let same =
+                std::fs::read(json_path(&target)).ok() == std::fs::read(json_path(&local)).ok();
+            if !same {
+                bail!(
+                    "rootfs path {} this snapshot's vmstate reopens already holds another \
+                     snapshot's rootfs; unpack it under its own tag",
+                    target.display()
+                );
+            }
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create {}", parent.display()))?;
+        }
+        for (from, to) in [
+            (json_path(&local), json_path(&target)),
+            (data_path(&local), data_path(&target)),
+        ] {
+            std::fs::rename(&from, &to)
+                .with_context(|| format!("move {} → {}", from.display(), to.display()))?;
+        }
+    }
+    // A link left by an earlier unpack or pause; the restore makes its own.
+    if std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
+        std::fs::remove_file(&target).with_context(|| format!("remove {}", target.display()))?;
+    }
+    eprintln!(
+        "✓ rootfs: {} written over template '{}' (rootfs sha256 {}); a restore \
+         needs that template served on this node",
+        hub::human_bytes(delta.stored_bytes()),
+        delta.base_tag,
+        delta.base_digest
     );
     Ok(())
 }
@@ -2833,6 +2848,10 @@ fn run_cmd(
                 memory_backend: forkd_vmm::MemoryBackend::File,
                 enable_diff_snapshots: false,
                 sync_guest_clocks: false,
+                // The lazy store beside the snapshots dir, as the daemon
+                // keeps it (a lazy template child's snapshot restores over
+                // a template served there).
+                lazy_root: Some(data_dir().join("lazy")),
                 socket_wait_timeout_secs: forkd_vmm::DEFAULT_SOCKET_WAIT_SECS,
             },
             &work_dir,
@@ -4270,6 +4289,7 @@ fn fork_cmd(
                 // CLI fork doesn't outlive its invocation, no diff snapshots.
                 enable_diff_snapshots: false,
                 sync_guest_clocks: false,
+                lazy_root: Some(data_dir().join("lazy")),
                 socket_wait_timeout_secs: forkd_vmm::DEFAULT_SOCKET_WAIT_SECS,
             },
             &work_dir,
@@ -5366,6 +5386,171 @@ mod tests {
         satisfy_rootfs(&rootfs, SidecarSource::LocalSibling(&pack), &unpacked_to)
             .expect("placement must be snap_dir-independent");
         assert_eq!(std::fs::read(&canonical).unwrap(), content);
+    }
+
+    /// Item 4314: the pack of a lazy template child's snapshot ships the
+    /// blocks the child wrote and a reference to the template, never the
+    /// template; unpacked on a fresh node, a disk of the template with the
+    /// delta written over it reads back the child's writes.
+    #[test]
+    fn a_lazy_child_snapshot_packs_its_writes_and_unpacks_over_the_template() {
+        use forkd_vmm::rootfs_delta::{data_path, json_path, RootfsDelta, FORMAT};
+        use sha2::{Digest, Sha256};
+        let tmp = tempfile::tempdir().unwrap();
+        // The template, hydrated in the node's lazy store; its recorded
+        // rootfs path links there. 16 MiB that does not compress.
+        let cached = tmp
+            .path()
+            .join("lazy")
+            .join("tpl")
+            .join("cache")
+            .join("rootfs.ext4");
+        std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
+        let template = tmp.path().join("snapshots").join("tpl").join("rootfs.ext4");
+        std::fs::create_dir_all(template.parent().unwrap()).unwrap();
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let base: Vec<u8> = (0..16 << 20)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+        std::fs::write(&cached, &base).unwrap();
+        std::os::unix::fs::symlink(&cached, &template).unwrap();
+        let digest = format!("{:x}", Sha256::digest(&base));
+        let index = serde_json::json!({
+            "object": "rootfs.chunks",
+            "size": base.len(),
+            "chunks": [],
+            "sha256": digest,
+        });
+        std::fs::write(
+            tmp.path().join("lazy").join("tpl").join("manifest.json"),
+            serde_json::json!({"tag": "tpl", "rootfs_target": template, "rootfs": index})
+                .to_string(),
+        )
+        .unwrap();
+
+        // The branch snapshot as `Vm::detour_rootfs_into` leaves it.
+        let snap = tmp.path().join("snapshots").join("paused");
+        std::fs::create_dir_all(&snap).unwrap();
+        let rootfs = snap.join("rootfs.ext4");
+        std::os::unix::fs::symlink(&template, &rootfs).unwrap();
+        let written: Vec<u8> = (0..8192u32).map(|i| (i % 7) as u8).collect();
+        std::fs::write(data_path(&rootfs), &written).unwrap();
+        let delta = RootfsDelta {
+            format: FORMAT,
+            base_tag: "tpl".into(),
+            base_rootfs: template.clone(),
+            base_digest: digest,
+            size: base.len() as u64,
+            extents: vec![(4096, 4096), (1 << 20, 4096)],
+        };
+        std::fs::write(json_path(&rootfs), serde_json::to_vec(&delta).unwrap()).unwrap();
+        std::fs::write(snap.join("vmstate"), b"vmstate").unwrap();
+        std::fs::write(snap.join("memory.bin"), b"memory").unwrap();
+        std::fs::write(
+            snap.join("snapshot.json"),
+            serde_json::json!({
+                "vmstate": snap.join("vmstate"),
+                "memory": snap.join("memory.bin"),
+                "rootfs": rootfs,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let out = tmp.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let pack = out.join("paused.forkd-snapshot.tar.zst");
+        let m = hub::pack("paused", None, None, &snap, &pack, 3).unwrap();
+        assert_eq!(m.forkd_pack_version, hub::PACK_FORMAT_VERSION_ROOTFS_DELTA);
+        assert!(m.rootfs.is_none(), "no sidecar for a delta");
+        let packed = std::fs::metadata(&pack).unwrap().len();
+        assert!(
+            packed < 64 * 1024,
+            "pack is {packed} bytes for 8 KiB of writes over a 16 MiB template"
+        );
+        assert_eq!(
+            std::fs::read_dir(&out).unwrap().count(),
+            1,
+            "only the pack: no rootfs sidecar"
+        );
+
+        // A fresh node: the snapshot dir is gone, the template is served.
+        std::fs::remove_dir_all(&snap).unwrap();
+        hub::unpack(&pack, &snap).unwrap();
+        place_rootfs_delta(&snap).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&rootfs).is_err(),
+            "the restore links the rootfs, from the node's own store"
+        );
+        let got = RootfsDelta::beside(&rootfs).unwrap().expect("delta placed");
+        assert_eq!(got, delta);
+
+        // What a restore does: find the template in the node's lazy store
+        // by content hash, make a disk of it, and write the delta over it.
+        let found = got.resolve_base(&tmp.path().join("lazy")).unwrap();
+        assert_eq!(found, std::fs::canonicalize(&cached).unwrap());
+        let disk = tmp.path().join("child.rootfs.ext4");
+        std::fs::copy(&found, &disk).unwrap();
+        got.apply(&data_path(&rootfs), &disk).unwrap();
+        let after = std::fs::read(&disk).unwrap();
+        assert_eq!(&after[4096..8192], &written[..4096]);
+        assert_eq!(&after[1 << 20..(1 << 20) + 4096], &written[4096..]);
+        assert_eq!(&after[..4096], &base[..4096]);
+        assert_eq!(&after[8192..1 << 20], &base[8192..1 << 20]);
+    }
+
+    /// Review of item 4314: a pack's `.delta.json` names the template's
+    /// rootfs path, and a crafted one can name any file on the host. Unpack
+    /// must never point the snapshot's rootfs at it, or the guest would get
+    /// that file as its disk.
+    #[test]
+    fn unpack_never_links_a_snapshot_rootfs_to_a_path_the_pack_names() {
+        use forkd_vmm::rootfs_delta::{data_path, json_path, RootfsDelta, FORMAT};
+        let tmp = tempfile::tempdir().unwrap();
+        let secret = tmp.path().join("host-secret");
+        std::fs::write(&secret, vec![7u8; 8192]).unwrap();
+        let snap = tmp.path().join("snapshots").join("crafted");
+        std::fs::create_dir_all(&snap).unwrap();
+        let rootfs = snap.join("rootfs.ext4");
+        std::fs::write(data_path(&rootfs), vec![0u8; 4096]).unwrap();
+        let delta = RootfsDelta {
+            format: FORMAT,
+            base_tag: "tpl".into(),
+            base_rootfs: secret.clone(),
+            base_digest: "0".repeat(64),
+            size: 8192,
+            extents: vec![(0, 4096)],
+        };
+        std::fs::write(json_path(&rootfs), serde_json::to_vec(&delta).unwrap()).unwrap();
+        std::os::unix::fs::symlink(&secret, &rootfs).unwrap();
+        std::fs::write(snap.join("vmstate"), b"vmstate").unwrap();
+        std::fs::write(snap.join("memory.bin"), b"memory").unwrap();
+        std::fs::write(
+            snap.join("snapshot.json"),
+            serde_json::json!({
+                "vmstate": snap.join("vmstate"),
+                "memory": snap.join("memory.bin"),
+                "rootfs": rootfs,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let pack = tmp.path().join("crafted.forkd-snapshot.tar.zst");
+        hub::pack("crafted", None, None, &snap, &pack, 3).unwrap();
+
+        std::fs::remove_dir_all(&snap).unwrap();
+        hub::unpack(&pack, &snap).unwrap();
+        let _ = place_rootfs_delta(&snap);
+        assert_ne!(
+            std::fs::read_link(&rootfs).ok(),
+            Some(secret),
+            "the snapshot's rootfs links to a host path the pack named"
+        );
     }
 
     /// validate_rootfs_target_path unit contract (fast, exhaustive):

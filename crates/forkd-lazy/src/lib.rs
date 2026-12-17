@@ -26,6 +26,7 @@
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -66,6 +67,12 @@ pub struct LazyFile {
     pub size: u64,
     /// One entry per chunk; `None` is an all-zero chunk, never stored.
     pub chunks: Vec<Option<ChunkRef>>,
+    /// sha256 of the file's uncompressed bytes: its content identity. The
+    /// chunk list only says where frames sit, so two files whose chunks
+    /// compress to the same lengths share it. Absent in manifests packed
+    /// before item 4314.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 impl LazyFile {
@@ -216,6 +223,7 @@ pub fn pack_reader(
         .unwrap_or(4)
         .min(16);
     let mut chunks = Vec::with_capacity(n);
+    let mut sha = Sha256::new();
     let mut offset = 0u64;
     let mut idx = 0usize;
     while idx < n {
@@ -230,14 +238,20 @@ pub fn pack_reader(
             .collect::<std::io::Result<_>>()
             .context("read input")?;
         let frames: Vec<Option<Vec<u8>>> = std::thread::scope(|s| {
+            // Hash the batch in order beside its compression.
+            let sha = &mut sha;
+            let batch = &batch;
+            let hashing = s.spawn(move || batch.iter().for_each(|buf| sha.update(buf)));
             let handles: Vec<_> = batch
                 .iter()
                 .map(|buf| s.spawn(move || compress_chunk(buf, level)))
                 .collect();
-            handles
+            let frames = handles
                 .into_iter()
                 .map(|h| h.join().expect("compress thread"))
-                .collect::<Result<_>>()
+                .collect::<Result<_>>();
+            hashing.join().expect("hash thread");
+            frames
         })?;
         for frame in frames {
             chunks.push(match frame {
@@ -262,6 +276,7 @@ pub fn pack_reader(
         object: object.to_string(),
         size,
         chunks,
+        sha256: Some(format!("{:x}", sha.finalize())),
     })
 }
 
@@ -389,6 +404,11 @@ mod tests {
             }
         }
         assert_eq!(back, data);
+        assert_eq!(
+            f.sha256.unwrap(),
+            format!("{:x}", Sha256::digest(&data)),
+            "the content hash covers every chunk, in order"
+        );
     }
 
     #[test]
@@ -416,6 +436,7 @@ mod tests {
                 object: MEMORY_OBJECT.into(),
                 size: 8193,
                 chunks: vec![None, None],
+                sha256: None,
             },
             rootfs: None,
             prefetch: Prefetch::default(),

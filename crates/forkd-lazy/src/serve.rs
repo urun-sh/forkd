@@ -38,9 +38,10 @@ pub const CLONE_BLOCK: u64 = 4096;
 /// Threads fetching the recorded prefetch list. High: these are the chunks
 /// the guest is about to fault on.
 const PREFETCH_THREADS: usize = 16;
-/// Threads hydrating the rest once prefetch is done. Low, so demand faults
-/// keep most of the node's bandwidth.
-const HYDRATE_THREADS: usize = 4;
+/// Threads hydrating the rest once prefetch is done. A create waits for the
+/// whole template (urun-python gates the seat on `local`), so this is the
+/// create's critical path: one store range read runs ~10 MB/s.
+const HYDRATE_THREADS: usize = 32;
 /// Threads fetching what is left of a template before a pause of one of its
 /// children: the pause copies the template's files and waits on this.
 const BRANCH_THREADS: usize = 16;
@@ -314,13 +315,22 @@ pub struct Stats {
 impl Stats {
     /// One chunk fetched: `n` stored bytes, `took` from the first attempt
     /// to the chunk landing in the cache (retries included).
-    fn add(&self, why: Why, n: u64, _took: Duration) {
-        match why {
-            Why::Demand => &self.demand_bytes,
-            Why::Prefetch => &self.prefetch_bytes,
-            Why::Hydrate => &self.hydrate_bytes,
-        }
-        .fetch_add(n, Ordering::Relaxed);
+    fn add(&self, why: Why, n: u64, took: Duration) {
+        let (bytes, chunks) = match why {
+            Why::Demand => (&self.demand_bytes, &self.demand_chunks),
+            Why::Prefetch => (&self.prefetch_bytes, &self.prefetch_chunks),
+            Why::Hydrate => (&self.hydrate_bytes, &self.hydrate_chunks),
+        };
+        bytes.fetch_add(n, Ordering::Relaxed);
+        chunks.fetch_add(1, Ordering::Relaxed);
+        let secs = took.as_secs_f64();
+        let slot = FETCH_SECONDS_BUCKETS
+            .iter()
+            .position(|&le| secs <= le)
+            .unwrap_or(FETCH_SECONDS_BUCKETS.len());
+        self.fetch_buckets[slot].fetch_add(1, Ordering::Relaxed);
+        self.fetch_micros
+            .fetch_add(took.as_micros() as u64, Ordering::Relaxed);
     }
 
     fn latency(&self) -> FetchLatency {
@@ -632,7 +642,7 @@ impl LazyTag {
         let h = self.stats.hydrate_bytes.load(Ordering::Relaxed);
         LazyStatus {
             tag: self.name.clone(),
-            state: if self.complete.load(Ordering::Acquire) {
+            state: if self.local_ms.load(Ordering::Acquire) != 0 {
                 "local"
             } else {
                 "serving"
@@ -936,6 +946,12 @@ impl LazyTag {
         if let Some(hook) = self.on_complete.lock().unwrap().take() {
             hook(&self);
         }
+        // Only now do new children get the plain files: `local` in the
+        // status means a spawn from here on never touches the store.
+        self.local_ms.store(
+            (self.registered.elapsed().as_millis() as u64).max(1),
+            Ordering::Release,
+        );
     }
 
     /// Fetch every chunk not on the node yet, in up to three rounds (a
@@ -1728,6 +1744,11 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         tag.start_background(Box::new(move |_t: &LazyTag| tx.send(()).unwrap()));
         rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        // `local` follows the switch hook.
+        let t0 = Instant::now();
+        while tag.status().state != "local" && t0.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let s = tag.status();
         assert_eq!(
             s.demand_chunks + s.prefetch_chunks + s.hydrate_chunks,

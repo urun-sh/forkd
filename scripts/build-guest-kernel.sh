@@ -192,6 +192,17 @@ time make vmlinux -j"$(nproc)" 2>&1 | tail -3
 
 [ -f vmlinux ] || { echo "ERROR: build did not produce vmlinux" >&2; exit 1; }
 
+# Check the linked image itself, not only the resolved .config: FC's ci.config
+# sets CONFIG_IKCONFIG, so the vmlinux carries the config it was built from.
+if [ -n "$KERNEL_FRAGMENT" ]; then
+    "$SRC_DIR/scripts/extract-ikconfig" vmlinux > "$WORK_DIR/vmlinux.config"
+    for name in $(sed -n 's/^\(CONFIG_[A-Z0-9_]*\)=y$/\1/p' "$KERNEL_FRAGMENT"); do
+        grep -qx "${name}=y" "$WORK_DIR/vmlinux.config" \
+            || { echo "ERROR: ${name}=y missing from the built vmlinux" >&2; exit 1; }
+    done
+    echo "==> vmlinux carries every ${KERNEL_FRAGMENT##*/} option =y"
+fi
+
 echo "==> built:"
 ls -la vmlinux
 command -v file >/dev/null && file vmlinux | head -1 || true

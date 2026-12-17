@@ -57,9 +57,10 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// Current pack format version emitted by `pack` for chained
@@ -903,7 +904,8 @@ pub fn unpack(pack_path: &Path, dest_dir: &Path) -> Result<Manifest> {
     let mut tar = tar::Archive::new(zstd_reader);
 
     let mut manifest: Option<Manifest> = None;
-    let mut extracted_files: Vec<String> = Vec::new();
+    // Each written file's path → the sha256 of its bytes, taken as it streamed.
+    let mut extracted: HashMap<PathBuf, String> = HashMap::new();
 
     for entry in tar
         .entries()
@@ -969,15 +971,15 @@ pub fn unpack(pack_path: &Path, dest_dir: &Path) -> Result<Manifest> {
             std::fs::create_dir_all(parent).ok();
         }
         let mut out = File::create(&dest).with_context(|| format!("create {}", dest.display()))?;
-        io::copy(&mut entry, &mut out).with_context(|| format!("write {}", dest.display()))?;
-        extracted_files.push(name.into_owned());
+        let sha = copy_sparse_hashed(&mut entry, &mut out, &dest)?;
+        extracted.insert(dest, sha);
     }
 
     let manifest = manifest.ok_or_else(|| {
         anyhow::anyhow!(
             "pack is missing manifest.toml — not a valid forkd snapshot pack \
              (extracted {} entries before noticing)",
-            extracted_files.len()
+            extracted.len()
         )
     })?;
 
@@ -987,7 +989,7 @@ pub fn unpack(pack_path: &Path, dest_dir: &Path) -> Result<Manifest> {
     if manifest.chain.is_empty() {
         // v1 layout.
         for entry in &manifest.files {
-            verify_one(&dest_dir.join(&entry.path), entry)?;
+            verify_one(&extracted, &dest_dir.join(&entry.path), entry)?;
         }
         rewrite_snapshot_paths(dest_dir)?;
     } else {
@@ -995,7 +997,7 @@ pub fn unpack(pack_path: &Path, dest_dir: &Path) -> Result<Manifest> {
         for link in &manifest.chain {
             let link_dir = dest_dir.join(&link.tag);
             for entry in &link.files {
-                verify_one(&link_dir.join(&entry.path), entry)?;
+                verify_one(&extracted, &link_dir.join(&entry.path), entry)?;
             }
             rewrite_snapshot_paths(&link_dir)?;
         }
@@ -1055,15 +1057,18 @@ pub(crate) fn rewrite_snapshot_paths(dir: &Path) -> Result<()> {
 }
 
 /// Verify a single extracted file against its [`FileEntry`] manifest
-/// declaration. Shared between v1 and v2 unpack paths.
-fn verify_one(path: &Path, entry: &FileEntry) -> Result<()> {
-    let actual = sha256_file(path).with_context(|| {
-        format!(
-            "hash {} for integrity check (declared in manifest)",
+/// declaration, by the sha256 `unpack` computed while it wrote the file
+/// (`extracted`, keyed by the path it wrote). Shared between v1 and v2.
+fn verify_one(extracted: &HashMap<PathBuf, String>, path: &Path, entry: &FileEntry) -> Result<()> {
+    let Some(actual) = extracted.get(path) else {
+        bail!(
+            "integrity check failed for {}: the manifest declares it but the pack \
+             carries no {}",
+            entry.path,
             path.display()
-        )
-    })?;
-    if actual != entry.sha256 {
+        );
+    };
+    if *actual != entry.sha256 {
         bail!(
             "integrity check failed for {}: file sha256={} but manifest says {}. \
              The pack is corrupted (truncated download? bit rot? tampered?).",
@@ -1073,6 +1078,39 @@ fn verify_one(path: &Path, entry: &FileEntry) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Copy `src` into the fresh file `out` in 64 KiB chunks, seeking past
+/// all-zero chunks so they stay holes, and return the sha256 of every byte
+/// read. One pass: a caller checks the hash without reading the file back.
+/// A pause pack's memory.bin is the guest's whole RAM, mostly zero pages,
+/// so writing and re-reading them was most of a resume (item 4379).
+fn copy_sparse_hashed(src: &mut impl Read, out: &mut File, path: &Path) -> Result<String> {
+    const CHUNK_SIZE: usize = 64 * 1024;
+    let mut hasher = Sha256::new();
+    let mut total: u64 = 0;
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    loop {
+        let n = src
+            .read(&mut buf)
+            .with_context(|| format!("read the bytes of {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        if buf[..n].iter().all(|&b| b == 0) {
+            out.seek(SeekFrom::Current(n as i64))
+                .with_context(|| format!("seek past zero block in {}", path.display()))?;
+        } else {
+            out.write_all(&buf[..n])
+                .with_context(|| format!("write {}", path.display()))?;
+        }
+        total += n as u64;
+    }
+    // A trailing hole only moved the offset: the length must be set.
+    out.set_len(total)
+        .with_context(|| format!("set final length on {}", path.display()))?;
+    Ok(hex(&hasher.finalize()))
 }
 
 /// Tag-name safety check used at pack-unpack boundaries. Mirrors the
@@ -1436,41 +1474,16 @@ pub fn place_rootfs_sidecar(src: &Path, dst: &Path, expected_sha: &str) -> Resul
             .with_context(|| format!("create rootfs dir {}", parent.display()))?;
     }
     let tmp = dst.with_extension("ext4.partial");
-    {
+    let actual = {
         let input = File::open(src).with_context(|| format!("open sidecar {}", src.display()))?;
         let mut dec = zstd::Decoder::new(input).context("init zstd decoder on sidecar")?;
         let mut out = File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
-        // Sparse-aware decompression: instead of io::copy (which writes
-        // every byte including zeroes, producing a fully-allocated file),
-        // read in chunks and seek past zero blocks to create sparse holes.
-        // This preserves sparse ext4 extents through the pack/pull sidecar
-        // round-trip. A 24 GiB rootfs with 2 GiB of actual content
-        // decompresses to a 2 GiB physical file.
-        const CHUNK_SIZE: usize = 65536; // 64 KiB
-        let mut total_written: u64 = 0;
-        let mut buf = vec![0u8; CHUNK_SIZE];
-        loop {
-            let n = dec.read(&mut buf).context("read decompressed chunk")?;
-            if n == 0 {
-                break;
-            }
-            if buf[..n].iter().all(|&b| b == 0) {
-                // Zero block — seek forward (creates a sparse hole).
-                out.seek(SeekFrom::Current(n as i64))
-                    .with_context(|| format!("seek past zero block in {}", tmp.display()))?;
-            } else {
-                out.write_all(&buf[..n])
-                    .with_context(|| format!("write chunk to {}", tmp.display()))?;
-            }
-            total_written += n as u64;
-        }
-        // Ensure the file length accounts for any trailing zero blocks
-        // (seek-past-EOF extends the file logically but we must set the
-        // final length explicitly).
-        out.set_len(total_written)
-            .with_context(|| format!("set final length on {}", tmp.display()))?;
-    }
-    let actual = sha256_file(&tmp)?;
+        // Sparse-aware decompression: zero blocks stay holes, so a 24 GiB
+        // rootfs with 2 GiB of actual content decompresses to a 2 GiB
+        // physical file, and the bytes are hashed as they stream instead of
+        // read back afterwards.
+        copy_sparse_hashed(&mut dec, &mut out, &tmp)?
+    };
     if !actual.eq_ignore_ascii_case(expected_sha) {
         let _ = std::fs::remove_file(&tmp);
         bail!(

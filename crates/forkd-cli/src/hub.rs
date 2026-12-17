@@ -2673,4 +2673,115 @@ mod tests {
             );
         }
     }
+
+    /// Item 4379: a pause pack's memory.bin is the guest's whole RAM (8 GiB
+    /// for an 8 GiB sandbox) and, for an idle guest, almost all zero pages.
+    /// Writing those zeros out (and reading them back to hash) was most of
+    /// a resume's unpack. Unpack must leave zero pages as holes.
+    #[test]
+    fn unpack_leaves_zero_pages_of_memory_bin_as_holes() {
+        const MIB: usize = 1024 * 1024;
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("vmstate"), b"vmstate-bytes").unwrap();
+        std::fs::write(
+            src.join("snapshot.json"),
+            br#"{"vmstate":"x","memory":"y","volumes":[]}"#,
+        )
+        .unwrap();
+        // 1 MiB of data, 6 MiB of WRITTEN zeros (not a hole), 1 MiB of data.
+        let mut memory = vec![0xA5u8; MIB];
+        memory.resize(7 * MIB, 0);
+        memory.resize(8 * MIB, 0x5A);
+        std::fs::write(src.join("memory.bin"), &memory).unwrap();
+
+        let pack_out = tmp.path().join("out.tar.zst");
+        pack(
+            "test/sparse-memory",
+            None,
+            None,
+            &src,
+            &pack_out,
+            ROOTFS_SIDECAR_ZSTD_LEVEL,
+        )
+        .expect("pack");
+        let dst = tmp.path().join("dst");
+        unpack(&pack_out, &dst).expect("unpack");
+
+        let out = dst.join("memory.bin");
+        assert!(
+            std::fs::read(&out).unwrap() == memory,
+            "memory.bin bytes changed"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::linux::fs::MetadataExt;
+            let physical = std::fs::metadata(&out).unwrap().st_blocks() * 512;
+            assert!(
+                physical <= 4 * MIB as u64,
+                "memory.bin's zero pages were written out: {physical} B allocated for \
+                 {} B with 2 MiB of data",
+                memory.len()
+            );
+        }
+    }
+
+    /// Unpack checks every file against the manifest's sha256; a pack whose
+    /// memory.bin bytes were altered after packing must fail the unpack.
+    #[test]
+    fn unpack_rejects_a_file_whose_bytes_miss_the_manifest_sha() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("vmstate"), b"vmstate-bytes").unwrap();
+        std::fs::write(src.join("memory.bin"), vec![7u8; 64 * 1024]).unwrap();
+        std::fs::write(
+            src.join("snapshot.json"),
+            br#"{"vmstate":"x","memory":"y","volumes":[]}"#,
+        )
+        .unwrap();
+        let good = tmp.path().join("good.tar.zst");
+        pack(
+            "test/tampered",
+            None,
+            None,
+            &src,
+            &good,
+            ROOTFS_SIDECAR_ZSTD_LEVEL,
+        )
+        .expect("pack");
+
+        // Same entries and manifest, one byte of memory.bin flipped.
+        let bad = tmp.path().join("bad.tar.zst");
+        {
+            let mut archive =
+                tar::Archive::new(zstd::Decoder::new(File::open(&good).unwrap()).unwrap());
+            let mut builder =
+                tar::Builder::new(zstd::Encoder::new(File::create(&bad).unwrap(), 3).unwrap());
+            for entry in archive.entries().unwrap() {
+                let mut entry = entry.unwrap();
+                let name = entry.path().unwrap().into_owned();
+                let mut body = Vec::new();
+                entry.read_to_end(&mut body).unwrap();
+                if name == Path::new("memory.bin") {
+                    body[100] ^= 0xFF;
+                }
+                let mut header = tar::Header::new_gnu();
+                header.set_size(body.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, &name, body.as_slice())
+                    .unwrap();
+            }
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+
+        let err = unpack(&bad, &tmp.path().join("dst")).expect_err("a tampered pack unpacked");
+        assert!(
+            format!("{err:#}").contains("integrity check failed for memory.bin"),
+            "{err:#}"
+        );
+    }
 }

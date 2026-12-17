@@ -166,15 +166,25 @@ impl LazyManifest {
     /// its base by it. Re-tracing the prefetch list keeps it; repacking the
     /// rootfs moves it. `None` for a template without a rootfs.
     pub fn rootfs_digest(&self) -> Option<String> {
+        Some(self.file_digest(self.rootfs.as_ref()?))
+    }
+
+    /// [`Self::rootfs_digest`] for the memory image: a memory delta names
+    /// its base by it.
+    pub fn memory_digest(&self) -> String {
+        self.file_digest(&self.memory)
+    }
+
+    fn file_digest(&self, f: &LazyFile) -> String {
         use sha2::{Digest, Sha256};
         use std::fmt::Write as _;
-        let r = self.rootfs.as_ref()?;
-        let index = serde_json::to_vec(&(self.chunk_size, r.size, &r.chunks)).ok()?;
+        let index = serde_json::to_vec(&(self.chunk_size, f.size, &f.chunks))
+            .expect("a chunk index serializes");
         let mut hex = String::with_capacity(64);
         for b in Sha256::digest(index) {
             let _ = write!(hex, "{b:02x}");
         }
-        Some(hex)
+        hex
     }
 }
 

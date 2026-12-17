@@ -1,5 +1,6 @@
 //! `forkd pack --rootfs-zstd-level` (env `FORKD_PACK_ROOTFS_ZSTD_LEVEL`) sets
-//! the zstd level of the rootfs sidecar; without it the sidecar stays at 19.
+//! the zstd level of the rootfs sidecar; without it `forkd pack` (the pause /
+//! snapshot path) uses 3. A template pack asks for 19 explicitly.
 //! Runs the real binary against a minimal local snapshot and compares the
 //! sidecar to the same bytes zstd-compressed at the expected level.
 
@@ -61,18 +62,18 @@ fn rootfs_zstd_level_sets_the_sidecar_level() {
     let at = |level| zstd::encode_all(rootfs.as_slice(), level).unwrap();
     assert_ne!(at(3), at(19), "the fixture must tell the levels apart");
 
-    assert_eq!(pack(dir.path(), "default", &[], &[]), at(19));
+    assert_eq!(pack(dir.path(), "default", &[], &[]), at(3));
     assert_eq!(
-        pack(dir.path(), "flag", &["--rootfs-zstd-level", "3"], &[]),
-        at(3)
+        pack(dir.path(), "flag", &["--rootfs-zstd-level", "19"], &[]),
+        at(19)
     );
     assert_eq!(
         pack(
             dir.path(),
             "env",
             &[],
-            &[("FORKD_PACK_ROOTFS_ZSTD_LEVEL", "3")]
+            &[("FORKD_PACK_ROOTFS_ZSTD_LEVEL", "19")]
         ),
-        at(3)
+        at(19)
     );
 }

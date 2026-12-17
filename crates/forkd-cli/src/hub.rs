@@ -188,7 +188,8 @@ const PACK_FORMAT_VERSION_V1: u32 = 1;
 /// these), but requires at least `vmstate` + `memory.bin` since those
 /// are the minimum for a usable snapshot. `rootfs_zstd_level` is the
 /// rootfs sidecar's zstd level ([`ROOTFS_SIDECAR_ZSTD_LEVEL`] for a pack
-/// published once and pulled everywhere).
+/// published once and pulled everywhere, [`PACK_ROOTFS_ZSTD_LEVEL`] for a
+/// pause).
 pub fn pack(
     tag: &str,
     description: Option<String>,
@@ -891,13 +892,16 @@ fn hex(bytes: &[u8]) -> String {
     s
 }
 
-/// Default zstd level for rootfs sidecars. Level 19 (vs the pack's
-/// default 3) buys ~25% on a real filesystem image — worth it when a
-/// sidecar is compressed once at pack time and downloaded by everyone.
-/// A pack made on every pause pays it each time (~226 s for a 3 GiB
-/// rootfs on 2 vCPUs, ~4 s at level 3), so `forkd pack` takes the level
-/// as `--rootfs-zstd-level`.
+/// zstd level of a rootfs sidecar published once and pulled everywhere (a
+/// template): `forkd push`, or `forkd pack --rootfs-zstd-level 19`. Level 19
+/// (vs the pack's 3) buys ~25% on a real filesystem image, and costs ~226 s
+/// for a 3 GiB rootfs on 2 vCPUs (~4 s at level 3).
 pub const ROOTFS_SIDECAR_ZSTD_LEVEL: i32 = 19;
+
+/// `forkd pack`'s default rootfs sidecar level: the pause / snapshot path,
+/// which recompresses the whole rootfs on every pause. A 20+ GiB rootfs at
+/// level 19 outlasts the hub's 360 s pause lapse; at level 3 it does not.
+pub const PACK_ROOTFS_ZSTD_LEVEL: i32 = 3;
 
 /// Sidecar filename for a rootfs with the given uncompressed sha256.
 /// Content-addressed (sha-named) so two packs sharing a base rootfs

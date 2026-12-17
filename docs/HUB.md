@@ -73,8 +73,9 @@ into the vmstate and reopens it verbatim at restore, so a pack without
 its rootfs is only restorable on the host that built it. `pack` records
 the rootfs path in `manifest.rootfs` and emits the rootfs as a
 **content-addressed `<sha256>.rootfs.zst` sidecar next to the pack**
-(zstd -19). On `pull`/`unpack`, forkd places it back at the recorded
-absolute path, skipping the download when a matching sha is already
+(zstd -3 by default; `--rootfs-zstd-level 19` for a template, which
+`forkd push` does itself). On `pull`/`unpack`, forkd places it back at the
+recorded absolute path, skipping the download when a matching sha is already
 present (so a chain of packs sharing a base rootfs fetches it once).
 Placement is validated: the recorded path must sit inside a
 forkd-managed root (the data dir, its `snapshots/` tree, or the rootfs

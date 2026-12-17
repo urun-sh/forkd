@@ -507,13 +507,13 @@ enum Cmd {
         /// Upstream base image (e.g. `python:3.12-slim`). Informational.
         #[arg(long)]
         base_image: Option<String>,
-        /// zstd level of the rootfs sidecar. The default (19) suits a
-        /// pack published once and pulled everywhere; a pack taken on
-        /// every pause wants a fast level (3).
+        /// zstd level of the rootfs sidecar. The default (3) suits a pack
+        /// taken on every pause; a pack published once and pulled
+        /// everywhere (a template) asks for 19.
         #[arg(
             long,
             env = "FORKD_PACK_ROOTFS_ZSTD_LEVEL",
-            default_value_t = hub::ROOTFS_SIDECAR_ZSTD_LEVEL,
+            default_value_t = hub::PACK_ROOTFS_ZSTD_LEVEL,
             value_parser = clap::value_parser!(i32).range(1..=22)
         )]
         rootfs_zstd_level: i32,

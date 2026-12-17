@@ -55,14 +55,11 @@ pub const NODE_FILL_SLOTS: usize = 48;
 /// A store that answers 429 or 503 is asked to slow down, not failing: such
 /// a read is retried this many times, apart from [`FETCH_ATTEMPTS`], after
 /// [`throttle_backoff`].
-#[allow(dead_code)] // red: the fix reads it
 const THROTTLE_ATTEMPTS: u32 = 8;
 #[cfg(not(test))]
-#[allow(dead_code)] // red: the fix reads it
 const THROTTLE_BASE: Duration = Duration::from_millis(500);
 #[cfg(test)]
 const THROTTLE_BASE: Duration = Duration::from_millis(1);
-#[allow(dead_code)] // red: the fix reads it
 const THROTTLE_MAX: Duration = Duration::from_secs(30);
 
 /// The store answered 429 or 503: slow down (`Retry-After`, when it says).
@@ -83,15 +80,23 @@ impl std::error::Error for Throttled {}
 /// The wait before the `n`th retry of a throttled read: the store's
 /// `Retry-After`, else 2^n x [`THROTTLE_BASE`], at most [`THROTTLE_MAX`],
 /// plus up to half again so the fill threads do not retry in step.
-#[allow(dead_code)] // red: the fix calls it
 fn throttle_backoff(n: u32, retry_after: Option<Duration>) -> Duration {
-    let _ = (n, retry_after);
-    Duration::ZERO
+    let wait = retry_after
+        .unwrap_or_else(|| THROTTLE_BASE.saturating_mul(1u32.checked_shl(n).unwrap_or(u32::MAX)))
+        .min(THROTTLE_MAX);
+    let spread = (wait / 2).as_nanos() as u64;
+    if spread == 0 {
+        return wait;
+    }
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos() as u64;
+    wait + Duration::from_nanos(seed % spread)
 }
 
 /// The node-wide cap on background fill reads ([`NODE_FILL_SLOTS`]), shared
 /// by every tag of one [`LazyRoot`].
-#[allow(dead_code)] // red: the fix reads the fields
 pub struct FillSlots {
     max: usize,
     used: Mutex<usize>,
@@ -109,15 +114,20 @@ impl FillSlots {
 
     /// Wait for a free slot; it is given back when the guard drops.
     fn acquire(&self) -> FillSlot<'_> {
+        let used = self.used.lock().unwrap();
+        let mut used = self.cv.wait_while(used, |n| *n >= self.max).unwrap();
+        *used += 1;
         FillSlot(self)
     }
 }
 
-#[allow(dead_code)] // red: the fix reads the field
 struct FillSlot<'a>(&'a FillSlots);
 
 impl Drop for FillSlot<'_> {
-    fn drop(&mut self) {}
+    fn drop(&mut self) {
+        *self.0.used.lock().unwrap() -= 1;
+        self.0.cv.notify_one();
+    }
 }
 
 /// Where chunk bytes come from: the template's store directory.
@@ -181,12 +191,26 @@ impl Objects for HttpObjects {
 
     fn get_range(&self, object: &str, offset: u64, len: u32) -> Result<Vec<u8>> {
         let range = format!("bytes={}-{}", offset, offset + len as u64 - 1);
-        let resp = self
+        let resp = match self
             .agent
             .get(&self.url(object)?)
             .set("Range", &range)
             .call()
-            .with_context(|| format!("GET {object} {range}"))?;
+        {
+            Ok(resp) => resp,
+            Err(ureq::Error::Status(status @ (429 | 503), resp)) => {
+                let retry_after = resp
+                    .header("Retry-After")
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .map(Duration::from_secs);
+                return Err(anyhow::Error::new(Throttled {
+                    status,
+                    retry_after,
+                })
+                .context(format!("GET {object} {range}")));
+            }
+            Err(e) => return Err(anyhow::Error::new(e).context(format!("GET {object} {range}"))),
+        };
         if resp.status() != 206 {
             bail!("GET {object} {range}: status {} (want 206)", resp.status());
         }
@@ -322,12 +346,9 @@ impl Source {
         let c = self.file.chunks[idx].expect("only stored chunks are fetched");
         let raw_len = self.file.chunk_len(self.chunk_size, idx) as usize;
         let t0 = Instant::now();
-        let mut last = None;
-        for attempt in 0..FETCH_ATTEMPTS {
-            if attempt > 0 {
-                std::thread::sleep(Duration::from_millis(100 << attempt));
-            }
-            match objects
+        let (mut failures, mut throttles) = (0, 0);
+        loop {
+            let e = match objects
                 .get_range(&self.file.object, c.offset, c.len)
                 .and_then(|frame| decode_chunk(&frame, raw_len))
             {
@@ -338,13 +359,26 @@ impl Source {
                     stats.add(why, c.len as u64, t0.elapsed());
                     return Ok(());
                 }
-                Err(e) => last = Some(e),
+                Err(e) => e,
+            };
+            // A store asking to slow down is waited out, not spent from the
+            // error budget; the fill slot stays held meanwhile.
+            if let Some(t) = e.downcast_ref::<Throttled>() {
+                if throttles < THROTTLE_ATTEMPTS {
+                    std::thread::sleep(throttle_backoff(throttles, t.retry_after));
+                    throttles += 1;
+                    continue;
+                }
             }
+            failures += 1;
+            if failures >= FETCH_ATTEMPTS {
+                return Err(e.context(format!(
+                    "{:?} chunk {idx} after {failures} failed and {throttles} throttled reads",
+                    self.kind
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(100 << failures));
         }
-        Err(last.unwrap().context(format!(
-            "{:?} chunk {idx} after {FETCH_ATTEMPTS} attempts",
-            self.kind
-        )))
     }
 
     /// Read `[offset, offset+len)` (clamped to the file), fetching what is

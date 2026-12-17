@@ -1,0 +1,94 @@
+# Copy to .github/workflows/guest-kernel-e2b.yml (needs `workflows` permission).
+#
+# Build and publish the E2B dev guest kernel (scripts/guest-kernel-e2b.config).
+# The build script checks the linked vmlinux (extract-ikconfig) and fails
+# before anything is published unless every fragment option is =y in the
+# image. Only then is the image released and the install pin moved to it.
+
+name: guest-kernel-e2b
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [dev]
+    paths:
+      - scripts/guest-kernel-e2b.config
+      - scripts/build-guest-kernel.sh
+      - scripts/install-guest-kernel.sh
+      - scripts/tests/build-guest-kernel-e2b.sh
+      - .github/workflows/guest-kernel-e2b.yml
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: guest-kernel-e2b
+  cancel-in-progress: false
+
+env:
+  KERNEL_BRANCH: microvm-kernel-6.1.141-8.249.amzn2023
+  ASSET: vmlinux-6.1.141-e2b-x86_64
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    env:
+      WORK_DIR: ${{ runner.temp }}/kb
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bc flex bison libelf-dev libssl-dev cpio
+      - name: Resolved config has NFS_V3=y
+        run: scripts/tests/build-guest-kernel-e2b.sh
+      - name: Build vmlinux (image check runs inside the build)
+        run: |
+          KERNEL_FRAGMENT=scripts/guest-kernel-e2b.config OUT_PATH= scripts/build-guest-kernel.sh
+          mkdir -p "$RUNNER_TEMP/out"
+          cp "$WORK_DIR/linux-$KERNEL_BRANCH/vmlinux" "$RUNNER_TEMP/out/$ASSET"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: e2b-vmlinux
+          path: ${{ runner.temp }}/out/${{ env.ASSET }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: e2b-vmlinux
+          path: out
+      - name: Release the image
+        id: release
+        run: |
+          tag="guest-kernel-6.1.141-e2b.${GITHUB_RUN_NUMBER}"
+          sha=$(sha256sum "out/$ASSET" | cut -d' ' -f1)
+          gh release create "$tag" "out/$ASSET" --target "$GITHUB_SHA" \
+            --title "$tag" --notes "E2B dev guest kernel: reference config + CONFIG_NFS_V3=y, built from $GITHUB_SHA."
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - name: Open the install pin PR
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          SHA: ${{ steps.release.outputs.sha }}
+        run: |
+          branch="guest-kernel-pin-${GITHUB_RUN_NUMBER}"
+          url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${ASSET}"
+          git checkout -b "$branch"
+          sed -i -e "s|^KERNEL_URL=.*|KERNEL_URL=\"\${KERNEL_URL:-$url}\"|" \
+                 -e "s|^EXPECTED_SHA256=.*|EXPECTED_SHA256=\"\${EXPECTED_SHA256:-$SHA}\"|" \
+                 scripts/install-guest-kernel.sh
+          if git diff --quiet; then echo "pin unchanged" >&2; exit 1; fi
+          git -c user.name="github-actions" -c user.email="github-actions@users.noreply.github.com" \
+            commit -am "install-guest-kernel: pin $TAG"
+          git push origin "$branch"
+          gh pr create --base dev --head "$branch" --title "Pin E2B guest kernel $TAG" \
+            --body "Moves the install pin to $TAG (sha256 $SHA). Built and checked by the guest-kernel-e2b workflow."

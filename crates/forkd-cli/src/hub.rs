@@ -586,8 +586,14 @@ fn emit_memory_delta(
     base_memory: &Path,
     level: i32,
 ) -> Result<(MemoryDeltaRef, std::path::PathBuf)> {
-    let _ = (snap_dir, pack_path, base_memory, level);
-    bail!("memory deltas are not implemented yet")
+    let memory = snap_dir.join("memory.bin");
+    eprintln!(
+        "==> memory delta of {} against {}...",
+        memory.display(),
+        base_memory.display()
+    );
+    let (stats, delta) = emit_delta(&memory, base_memory, pack_path, MEMORY_DELTA_FILE, level)?;
+    Ok((MemoryDeltaRef { size: stats.size }, delta))
 }
 
 /// Write `child` as a delta against `base` into `.<name>.partial-<pid>`

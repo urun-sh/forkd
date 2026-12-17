@@ -97,8 +97,19 @@ pub fn base_rootfs(snapshot_root: &Path, base: &RootfsBase) -> Result<PathBuf> {
 /// This node's complete local copy of `base`'s memory image, on the terms
 /// of [`base_rootfs`] plus a matching memory digest.
 pub fn base_memory(snapshot_root: &Path, base: &RootfsBase) -> Result<PathBuf> {
-    let _ = (snapshot_root, base);
-    bail!("memory deltas are not implemented yet")
+    let Some(want) = &base.memory_digest else {
+        bail!("base '{}' records no memory digest", base.tag);
+    };
+    base_cache(snapshot_root, base, "memory.bin", |m| {
+        let have = m.memory_digest();
+        if &have != want {
+            bail!(
+                "base '{}' serves memory digest {have}; the delta was taken against {want}",
+                base.tag
+            );
+        }
+        Ok(())
+    })
 }
 
 fn base_cache(

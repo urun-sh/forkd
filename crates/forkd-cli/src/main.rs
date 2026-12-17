@@ -1463,8 +1463,9 @@ fn lazy_pack_cmd(
 
 /// Whether a trace recording stops: past `max`, or past `min` once the
 /// trace has not grown for `quiet`.
-fn trace_done(_elapsed: Duration, _since_growth: Duration, _limits: [Duration; 3]) -> bool {
-    false
+fn trace_done(elapsed: Duration, since_growth: Duration, limits: [Duration; 3]) -> bool {
+    let [min, quiet, max] = limits;
+    elapsed >= max || (elapsed >= min && since_growth >= quiet)
 }
 
 /// `forkd lazy-trace`: see [`Cmd::LazyTrace`]. `limits` is `[min, quiet, max]`.

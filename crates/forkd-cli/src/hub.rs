@@ -1339,7 +1339,7 @@ pub fn lazy_pack_from_pack(
                 if !m.chain.is_empty() {
                     bail!("chain (v2) pack: compact the chain and re-publish before lazy-packing");
                 }
-                if m.rootfs_delta.is_some() {
+                if m.forkd_pack_version == PACK_FORMAT_VERSION_DELTA {
                     bail!("rootfs delta (v3) pack: lazy-pack the template it was taken against");
                 }
                 if m.forkd_pack_version == PACK_FORMAT_VERSION_ROOTFS_DELTA {
@@ -1897,7 +1897,11 @@ mod tests {
         std::fs::create_dir_all(&src).unwrap();
         std::fs::write(src.join("vmstate"), b"vmstate-bytes").unwrap();
         std::fs::write(src.join("memory.bin"), vec![0u8; 4096]).unwrap();
-        let rootfs = tmp.path().join("snapshots").join("ckpt-a").join("rootfs.ext4");
+        let rootfs = tmp
+            .path()
+            .join("snapshots")
+            .join("ckpt-a")
+            .join("rootfs.ext4");
         std::fs::write(
             src.join("snapshot.json"),
             format!(
@@ -1908,8 +1912,7 @@ mod tests {
         .unwrap();
         let child = tmp.path().join("child.ext4");
         std::fs::write(&child, &disk).unwrap();
-        forkd_lazy::delta::write_delta(&child, &template, &src.join(ROOTFS_DELTA_FILE), 3)
-            .unwrap();
+        forkd_lazy::delta::write_delta(&child, &template, &src.join(ROOTFS_DELTA_FILE), 3).unwrap();
 
         let base = forkd_lazy::delta::RootfsBase {
             tag: "omarchy".into(),

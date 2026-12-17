@@ -168,12 +168,20 @@ impl LazyManifest {
         v
     }
 
-    /// Identity of the rootfs bytes this manifest serves: sha256 over the
-    /// chunk size, the rootfs size and its chunk index. A rootfs delta names
-    /// its base by it. Re-tracing the prefetch list keeps it; repacking the
-    /// rootfs moves it. `None` for a template without a rootfs.
+    /// Identity of the rootfs bytes this manifest serves: the sha256 of the
+    /// uncompressed rootfs, recorded by [`pack_reader`]. A lazy child's
+    /// rootfs delta names its template by it, so a republished template with
+    /// other bytes never matches, whatever its chunk layout. `None` for a
+    /// template without a rootfs, or one packed before the hash was recorded.
     pub fn rootfs_digest(&self) -> Option<String> {
-        use sha2::{Digest, Sha256};
+        Some(self.rootfs.as_ref()?.sha256.as_ref()?.to_ascii_lowercase())
+    }
+
+    /// sha256 over the chunk size, the rootfs size and its chunk index: what
+    /// a v3 pack (`delta::RootfsBase::digest`) names its template by. It
+    /// follows the chunk layout, not the bytes, so it only checks v3 packs,
+    /// which record nothing stronger.
+    pub(crate) fn rootfs_layout_digest(&self) -> Option<String> {
         use std::fmt::Write as _;
         let r = self.rootfs.as_ref()?;
         let index = serde_json::to_vec(&(self.chunk_size, r.size, &r.chunks)).ok()?;
@@ -430,8 +438,14 @@ mod tests {
         let manifest = |name: &str, data: &[u8]| {
             let src = dir.path().join(name);
             std::fs::write(&src, data).unwrap();
-            let rootfs = pack_file(&src, &dir.path().join(format!("{name}.chunks")), "r", 65536, 3)
-                .unwrap();
+            let rootfs = pack_file(
+                &src,
+                &dir.path().join(format!("{name}.chunks")),
+                "r",
+                65536,
+                3,
+            )
+            .unwrap();
             LazyManifest {
                 schema: SCHEMA,
                 tag: "tpl".into(),

@@ -36,7 +36,8 @@ const END: u64 = u64::MAX;
 pub struct RootfsBase {
     /// Lazily served template tag.
     pub tag: String,
-    /// [`crate::LazyManifest::rootfs_digest`] of the template's manifest.
+    /// [`crate::LazyManifest::rootfs_layout_digest`] of the template's
+    /// manifest: its chunk layout, all a v3 pack records.
     pub digest: String,
 }
 
@@ -58,7 +59,7 @@ pub fn base_rootfs(snapshot_root: &Path, base: &RootfsBase) -> Result<PathBuf> {
             base.tag
         )
     })?;
-    match m.rootfs_digest() {
+    match m.rootfs_layout_digest() {
         Some(d) if d == base.digest => {}
         Some(d) => bail!(
             "rootfs base '{}' serves digest {d}; the delta was taken against {}",
@@ -519,13 +520,13 @@ mod engine {
         }
 
         #[test]
-        fn the_base_digest_ignores_prefetch_and_follows_the_rootfs_chunks() {
+        fn the_v3_base_digest_ignores_prefetch_and_follows_the_rootfs_chunks() {
             let m = manifest("t", ChunkRef { offset: 0, len: 10 });
             let mut re_traced = m.clone();
             re_traced.prefetch.rootfs = vec![0];
-            assert_eq!(m.rootfs_digest(), re_traced.rootfs_digest());
+            assert_eq!(m.rootfs_layout_digest(), re_traced.rootfs_layout_digest());
             let repacked = manifest("t", ChunkRef { offset: 0, len: 11 });
-            assert_ne!(m.rootfs_digest(), repacked.rootfs_digest());
+            assert_ne!(m.rootfs_layout_digest(), repacked.rootfs_layout_digest());
         }
 
         #[test]
@@ -536,7 +537,7 @@ mod engine {
             let dir = served(td.path(), &m, false);
             let base = RootfsBase {
                 tag: "omarchy".into(),
-                digest: m.rootfs_digest().unwrap(),
+                digest: m.rootfs_layout_digest().unwrap(),
             };
             let err = base_rootfs(&snaps, &base).unwrap_err();
             assert!(format!("{err:#}").contains("hydrate"), "{err:#}");

@@ -12,6 +12,7 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 zstd = "0.13"
+sha2 = "0.10"
 ureq = "2"
 
 [target.'cfg(target_os = "linux")'.dependencies]

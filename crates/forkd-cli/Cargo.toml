@@ -21,7 +21,8 @@ tracing-subscriber.workspace = true
 # Snapshot Hub (`forkd pack` / `unpack` / `pull` / `images`).
 sha2 = "0.10"
 tar = "0.4"
-zstd = "0.13"
+# zstdmt: a pack compresses its memory image on every core.
+zstd = { version = "0.13", features = ["zstdmt"] }
 toml = "0.8"
 ureq = "2"
 

@@ -230,8 +230,15 @@ pub enum Why {
 }
 
 const ABSENT: u8 = 0;
+/// A fill thread is fetching the chunk.
 const FETCHING: u8 = 1;
 const PRESENT: u8 = 2;
+
+/// The most a guest fault waits on the store, retries and throttling
+/// included: past it the read fails with EIO rather than stall the guest
+/// (and the FUSE worker serving it) for minutes of fill-paced backoff.
+#[allow(dead_code)] // red: the fix reads it
+const DEMAND_DEADLINE: Duration = Duration::from_secs(3);
 
 /// One lazily filled file: a sparse cache file plus per-chunk state.
 pub struct Source {
@@ -319,13 +326,7 @@ impl Source {
                         continue;
                     }
                     let r = self.fetch(idx, why, objects, stats);
-                    let next = if r.is_ok() { PRESENT } else { ABSENT };
-                    if r.is_ok() {
-                        self.missing.fetch_sub(1, Ordering::AcqRel);
-                    }
-                    self.state[idx].store(next, Ordering::Release);
-                    let _g = self.lock.lock().unwrap();
-                    self.cv.notify_all();
+                    self.settle(idx, FETCHING, r.is_ok());
                     return r.map_err(|e| {
                         tracing::error!(kind = ?self.kind, chunk = idx, error = %format!("{e:#}"), "lazy chunk fetch failed");
                         std::io::Error::from_raw_os_error(libc::EIO)
@@ -340,6 +341,18 @@ impl Source {
                 }
             }
         }
+    }
+
+    /// A fetch of chunk `idx` that held it in state `from` ended: present
+    /// on success, absent again on failure. Wakes the waiters.
+    fn settle(&self, idx: usize, from: u8, ok: bool) {
+        let _ = from;
+        if ok {
+            self.missing.fetch_sub(1, Ordering::AcqRel);
+        }
+        self.state[idx].store(if ok { PRESENT } else { ABSENT }, Ordering::Release);
+        let _g = self.lock.lock().unwrap();
+        self.cv.notify_all();
     }
 
     fn fetch(&self, idx: usize, why: Why, objects: &dyn Objects, stats: &Stats) -> Result<()> {
@@ -1585,11 +1598,12 @@ mod tests {
     }
 
     /// Objects read from a local directory, counting bytes; the first
-    /// `throttles` range reads answer 503.
+    /// `throttles` range reads answer 503, with `retry_after`.
     struct DirObjects {
         dir: PathBuf,
         bytes: AtomicU64,
         throttles: Mutex<u32>,
+        retry_after: Mutex<Option<Duration>>,
         flight: Arc<Flight>,
     }
 
@@ -1609,7 +1623,7 @@ mod tests {
             if throttled {
                 return Err(anyhow::Error::new(Throttled {
                     status: 503,
-                    retry_after: None,
+                    retry_after: *self.retry_after.lock().unwrap(),
                 })
                 .context(format!("GET {object}")));
             }
@@ -1690,6 +1704,7 @@ mod tests {
             dir: store,
             bytes: AtomicU64::new(0),
             throttles: Mutex::new(0),
+            retry_after: Mutex::new(None),
             flight,
         });
         let tag = LazyTag::open("t", &dir.join("lazy"), manifest, objects.clone(), fills).unwrap();
@@ -1727,6 +1742,52 @@ mod tests {
         let got = tag.read(Kind::Memory, 0, 4096).unwrap();
         assert_eq!(got, mem[..4096]);
         assert_eq!(*objects.throttles.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_guest_fault_on_a_throttling_store_fails_within_its_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tag, objects, ..) = fixture(dir.path());
+        // Every read is throttled with Retry-After 10 s: the fill ladder
+        // would hold the guest (and its FUSE worker) for minutes.
+        *objects.throttles.lock().unwrap() = u32::MAX;
+        *objects.retry_after.lock().unwrap() = Some(Duration::from_secs(10));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let r = tag.read(Kind::Memory, 0, 4096);
+            let _ = tx.send(r.map(|_| ()).map_err(|e| e.raw_os_error()));
+        });
+        let got = rx
+            .recv_timeout(DEMAND_DEADLINE + Duration::from_secs(2))
+            .expect("the guest's read stalls past its deadline");
+        assert_eq!(got, Err(Some(libc::EIO)));
+    }
+
+    #[test]
+    fn a_guest_fault_does_not_wait_behind_a_fill_fetching_its_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tag, _, mem, _) = fixture(dir.path());
+        // A fill thread holds chunk 3, backing off a throttled store, say.
+        tag.memory.state[3].store(FETCHING, Ordering::Release);
+        let before = tag.status().hydrated_chunks;
+        let off = 3 * CS;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = tag.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(
+                t.read(Kind::Memory, off, 4096)
+                    .map_err(|e| e.raw_os_error()),
+            );
+        });
+        let got = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the guest's read waits behind the fill");
+        assert_eq!(got.unwrap(), mem[off as usize..off as usize + 4096]);
+        assert_eq!(tag.status().hydrated_chunks, before + 1);
+        // The fill then fails: the chunk stays present and counted once.
+        tag.memory.settle(3, FETCHING, false);
+        assert_eq!(tag.memory.state[3].load(Ordering::Acquire), PRESENT);
+        assert_eq!(tag.status().hydrated_chunks, before + 1);
     }
 
     #[test]

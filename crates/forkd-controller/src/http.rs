@@ -110,6 +110,11 @@ pub struct AppState {
     /// associated snapshot files are unrecoverable.
     #[cfg(target_os = "linux")]
     pub live_in_flight: Mutex<HashMap<String, LiveBranchHandle>>,
+    /// Templates served lazily: their files fetch chunks from the store on
+    /// first touch, so a create on a node that has never seen the template
+    /// boots at once instead of after a whole-pack download.
+    #[cfg(target_os = "linux")]
+    pub lazy: forkd_lazy::serve::LazyRoot,
     /// Test-only owner of the scratch `TempDir` backing `snapshot_root`,
     /// the registry file and `prewarm_scratch_dir`. Tying the directory's
     /// lifetime to the state means dropping the last `Arc` reaps it; the
@@ -206,7 +211,7 @@ impl AppState {
 }
 
 pub fn router(state: SharedState) -> Router {
-    Router::new()
+    let r = Router::new()
         .route("/healthz", get(healthz))
         .route("/version", get(version))
         .route("/metrics", get(metrics))
@@ -229,8 +234,72 @@ pub fn router(state: SharedState) -> Router {
             get(get_workspace).delete(delete_workspace),
         )
         .route("/v1/workspaces/:name/suspend", post(suspend_workspace))
-        .route("/v1/workspaces/:name/resume", post(resume_workspace))
-        .with_state(state)
+        .route("/v1/workspaces/:name/resume", post(resume_workspace));
+    #[cfg(target_os = "linux")]
+    let r = r
+        .route(
+            "/v1/snapshots/:tag/lazy",
+            get(lazy_status).post(register_lazy),
+        )
+        .route("/v1/snapshots/:tag/lazy/trace", get(lazy_trace));
+    r.with_state(state)
+}
+
+#[cfg(target_os = "linux")]
+#[derive(serde::Deserialize)]
+struct RegisterLazyRequest {
+    /// Object name (`manifest.json`, `vmstate`, `memory.chunks`,
+    /// `rootfs.chunks`) → presigned GET URL. The caller holds the store
+    /// credentials; the daemon only ever sees these URLs.
+    urls: HashMap<String, String>,
+}
+
+/// `POST /v1/snapshots/:tag/lazy`: make `tag` spawnable from the lazy
+/// store objects behind `urls`. Fetches only the manifest and vmstate;
+/// returns once a create can restore it. Repeat calls refresh the URLs.
+#[cfg(target_os = "linux")]
+async fn register_lazy(
+    State(s): State<SharedState>,
+    Path(tag): Path<String>,
+    Json(req): Json<RegisterLazyRequest>,
+) -> Response {
+    if !is_safe_tag(&tag) {
+        return bad_request("tag must be 1-64 chars, ASCII alnum or dash/underscore");
+    }
+    let state = s.clone();
+    let t = tag.clone();
+    match tokio::task::spawn_blocking(move || state.lazy.register(&t, req.urls)).await {
+        Ok(Ok(status)) => Json(status).into_response(),
+        // The caller pulls the whole pack instead.
+        Ok(Err(e))
+            if e.downcast_ref::<forkd_lazy::serve::TargetOccupied>()
+                .is_some() =>
+        {
+            conflict(&format!("lazy register `{tag}`: {e:#}"))
+        }
+        Ok(Err(e)) => server_error(&format!("lazy register `{tag}`: {e:#}")),
+        Err(e) => server_error(&format!("blocking task panicked: {e}")),
+    }
+}
+
+/// `GET /v1/snapshots/:tag/lazy`: bytes fetched (demand / prefetch /
+/// hydrate) and chunks on the node for a lazily served tag.
+#[cfg(target_os = "linux")]
+async fn lazy_status(State(s): State<SharedState>, Path(tag): Path<String>) -> Response {
+    match s.lazy.status(&tag) {
+        Some(status) => Json(status).into_response(),
+        None => not_found(&format!("lazy tag `{tag}`")),
+    }
+}
+
+/// `GET /v1/snapshots/:tag/lazy/trace`: chunks read on demand, in
+/// first-touch order — what a publish records as the prefetch list.
+#[cfg(target_os = "linux")]
+async fn lazy_trace(State(s): State<SharedState>, Path(tag): Path<String>) -> Response {
+    match s.lazy.trace(&tag) {
+        Some(trace) => Json(trace).into_response(),
+        None => not_found(&format!("lazy tag `{tag}`")),
+    }
 }
 
 async fn healthz() -> impl IntoResponse {
@@ -3574,6 +3643,11 @@ mod tests {
             prewarm_scratch_dir,
             #[cfg(target_os = "linux")]
             live_in_flight: Mutex::new(HashMap::new()),
+            #[cfg(target_os = "linux")]
+            lazy: forkd_lazy::serve::LazyRoot::new(
+                td.path().join("snapshots"),
+                td.path().join("lazy"),
+            ),
             _tempdir: Some(td),
         })
     }
@@ -3604,6 +3678,11 @@ mod tests {
             prewarm_scratch_dir,
             #[cfg(target_os = "linux")]
             live_in_flight: Mutex::new(HashMap::new()),
+            #[cfg(target_os = "linux")]
+            lazy: forkd_lazy::serve::LazyRoot::new(
+                td.path().join("snapshots"),
+                td.path().join("lazy"),
+            ),
             _tempdir: Some(td),
         })
     }

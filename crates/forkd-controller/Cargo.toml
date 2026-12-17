@@ -37,6 +37,9 @@ time = { version = "0.3", default-features = false, features = ["formatting", "m
 # length-difference path was distinguishable from the length-equal
 # path by timing. `subtle` is the standard crate, no_std, no deps.
 subtle = { version = "2", default-features = false }
+# Lazy templates: chunked store format + the FUSE view that fetches on
+# first touch (POST /v1/snapshots/:tag/lazy).
+forkd-lazy = { path = "../forkd-lazy" }
 
 # posix_fallocate for the memory.bin pre-allocation in BRANCH path
 # (issue #146). Avoids ext4 mballoc cost on writeback.

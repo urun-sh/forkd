@@ -1114,6 +1114,142 @@ pub fn place_rootfs_sidecar(src: &Path, dst: &Path, expected_sha: &str) -> Resul
     Ok(())
 }
 
+/// Reader that sha256s what passes through it.
+struct Hashing<R> {
+    inner: R,
+    hasher: Sha256,
+}
+
+impl<R: Read> Read for Hashing<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+}
+
+/// Convert a published v1 pack (and its rootfs sidecar beside it) into a
+/// lazy store directory without unpacking either to disk: memory.bin is
+/// chunked straight out of the tar stream and the rootfs straight out of
+/// the sidecar's zstd stream. Both are sha256-checked against the pack
+/// manifest on the way through.
+pub fn lazy_pack_from_pack(
+    pack_path: &Path,
+    out: &Path,
+    level: i32,
+) -> Result<forkd_lazy::LazyManifest> {
+    std::fs::create_dir_all(out).with_context(|| format!("create {}", out.display()))?;
+    let in_file = File::open(pack_path).with_context(|| format!("open {}", pack_path.display()))?;
+    let mut tar = tar::Archive::new(zstd::Decoder::new(in_file).context("zstd decoder on pack")?);
+    let mut manifest: Option<Manifest> = None;
+    let mut memory: Option<(forkd_lazy::LazyFile, String)> = None;
+    let mut have_vmstate = false;
+    for entry in tar.entries().context("open the tar inside the pack")? {
+        let mut entry = entry.context("read a pack entry")?;
+        let name = entry
+            .path()
+            .context("entry path")?
+            .to_string_lossy()
+            .into_owned();
+        match name.as_str() {
+            "manifest.toml" => {
+                let mut buf = String::new();
+                entry.read_to_string(&mut buf)?;
+                let m: Manifest = toml::from_str(&buf).context("parse manifest.toml")?;
+                if !m.chain.is_empty() {
+                    bail!("chain (v2) pack: compact the chain and re-publish before lazy-packing");
+                }
+                manifest = Some(m);
+            }
+            "vmstate" => {
+                let mut f = File::create(out.join(forkd_lazy::VMSTATE))?;
+                io::copy(&mut entry, &mut f).context("copy vmstate")?;
+                have_vmstate = true;
+            }
+            "memory.bin" => {
+                let size = entry.header().size().context("memory.bin size")?;
+                let mut r = Hashing {
+                    inner: &mut entry,
+                    hasher: Sha256::new(),
+                };
+                let f = forkd_lazy::pack_reader(
+                    &mut r,
+                    size,
+                    &out.join(forkd_lazy::MEMORY_OBJECT),
+                    forkd_lazy::MEMORY_OBJECT,
+                    forkd_lazy::DEFAULT_CHUNK_SIZE,
+                    level,
+                )
+                .context("chunk memory.bin")?;
+                memory = Some((f, hex(&r.hasher.finalize())));
+            }
+            _ => {}
+        }
+    }
+    let m = manifest.context("pack has no manifest.toml")?;
+    let (memory, memory_sha) = memory.context("pack has no memory.bin")?;
+    if !have_vmstate {
+        bail!("pack has no vmstate");
+    }
+    let want = m
+        .files
+        .iter()
+        .find(|f| f.path == "memory.bin")
+        .context("pack manifest lists no memory.bin")?;
+    if !want.sha256.eq_ignore_ascii_case(&memory_sha) {
+        bail!("memory.bin sha256 {memory_sha} != manifest {}", want.sha256);
+    }
+    let (rootfs, target) = match &m.rootfs {
+        None => (None, None),
+        Some(r) => {
+            let dir = match pack_path.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            let sidecar = dir.join(rootfs_sidecar_name(&r.sha256));
+            let input = File::open(&sidecar)
+                .with_context(|| format!("open sidecar {}", sidecar.display()))?;
+            let mut rd = Hashing {
+                inner: zstd::Decoder::new(input).context("zstd decoder on sidecar")?,
+                hasher: Sha256::new(),
+            };
+            let f = forkd_lazy::pack_reader(
+                &mut rd,
+                r.size,
+                &out.join(forkd_lazy::ROOTFS_OBJECT),
+                forkd_lazy::ROOTFS_OBJECT,
+                forkd_lazy::DEFAULT_CHUNK_SIZE,
+                level,
+            )
+            .context("chunk rootfs")?;
+            let mut rest = [0u8; 1];
+            if rd.read(&mut rest)? != 0 {
+                bail!(
+                    "rootfs sidecar holds more than the manifest's {} bytes",
+                    r.size
+                );
+            }
+            let sha = hex(&rd.hasher.finalize());
+            if !sha.eq_ignore_ascii_case(&r.sha256) {
+                bail!("rootfs sha256 {sha} != manifest {}", r.sha256);
+            }
+            (Some(f), Some(std::path::PathBuf::from(&r.target_path)))
+        }
+    };
+    let lazy = forkd_lazy::LazyManifest {
+        schema: forkd_lazy::SCHEMA,
+        tag: m.tag.clone(),
+        chunk_size: forkd_lazy::DEFAULT_CHUNK_SIZE,
+        rootfs_target: target,
+        memory,
+        rootfs,
+        prefetch: forkd_lazy::Prefetch::default(),
+    };
+    lazy.validate()?;
+    forkd_lazy::write_manifest(&out.join(forkd_lazy::MANIFEST), &lazy)?;
+    Ok(lazy)
+}
+
 /// Render a list-of-local-snapshots line for `forkd images list`. Walks
 /// `snapshots/` under the data dir and reports tag + total size +
 /// memory.bin size + dir mtime.
@@ -1546,6 +1682,73 @@ mod tests {
         assert!(
             !dst.join("rootfs.ext4").exists(),
             "rootfs should be transported only via the sidecar, not the tar"
+        );
+    }
+
+    /// A published pack converts to a lazy store dir whose chunks decode
+    /// back to the exact memory and rootfs bytes, with the vmstate's
+    /// rootfs path carried over as the target.
+    #[test]
+    fn lazy_pack_from_pack_round_trips() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("vmstate"), b"vmstate-bytes").unwrap();
+        let cs = forkd_lazy::DEFAULT_CHUNK_SIZE as usize;
+        let mut memory = vec![0u8; 3 * cs + 4096];
+        memory[cs + 7] = 1;
+        memory[3 * cs + 9] = 2;
+        std::fs::write(src.join("memory.bin"), &memory).unwrap();
+        let rootfs = src.join("rootfs.ext4");
+        let mut rootfs_bytes = vec![0u8; 2 * cs];
+        rootfs_bytes[5] = 0xEE;
+        std::fs::write(&rootfs, &rootfs_bytes).unwrap();
+        std::fs::write(
+            src.join("snapshot.json"),
+            format!(
+                r#"{{"vmstate":"x","memory":"y","rootfs":"{}","volumes":[]}}"#,
+                rootfs.display()
+            ),
+        )
+        .unwrap();
+        let pack_out = tmp.path().join("out.tar.zst");
+        pack("t", None, None, &src, &pack_out, 3).unwrap();
+
+        let out = tmp.path().join("lazy");
+        let m = lazy_pack_from_pack(&pack_out, &out, 3).unwrap();
+        assert_eq!(m.rootfs_target.as_deref(), Some(rootfs.as_path()));
+        assert_eq!(
+            std::fs::read(out.join("vmstate")).unwrap(),
+            b"vmstate-bytes"
+        );
+        assert_eq!(
+            m.memory
+                .chunks
+                .iter()
+                .map(Option::is_some)
+                .collect::<Vec<_>>(),
+            [false, true, false, true]
+        );
+        let decode = |f: &forkd_lazy::LazyFile| -> Vec<u8> {
+            let blob = std::fs::read(out.join(&f.object)).unwrap();
+            let mut v = Vec::new();
+            for (i, c) in f.chunks.iter().enumerate() {
+                let len = f.chunk_len(m.chunk_size, i) as usize;
+                match c {
+                    None => v.resize(v.len() + len, 0),
+                    Some(c) => v.extend(
+                        forkd_lazy::decode_chunk(&blob[c.offset as usize..][..c.len as usize], len)
+                            .unwrap(),
+                    ),
+                }
+            }
+            v
+        };
+        assert_eq!(decode(&m.memory), memory);
+        assert_eq!(decode(m.rootfs.as_ref().unwrap()), rootfs_bytes);
+        assert_eq!(
+            forkd_lazy::read_manifest(&out.join("manifest.json")).unwrap(),
+            m
         );
     }
 

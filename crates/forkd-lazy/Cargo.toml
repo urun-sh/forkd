@@ -1,0 +1,24 @@
+[package]
+name = "forkd-lazy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Lazy-loaded forkd templates: a chunked store format and the node-side FUSE view that fetches chunks on first touch"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+zstd = "0.13"
+ureq = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+# Pure-Rust mount (no libfuse): the daemon runs as root and mounts with
+# mount(2). abi-7-31 for lseek (SEEK_DATA) and max_background.
+fuser = { version = "0.15.1", default-features = false, features = ["abi-7-31"] }
+
+[dev-dependencies]
+tempfile = "3"

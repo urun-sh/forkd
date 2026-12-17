@@ -1,0 +1,1276 @@
+//! Node side of a lazy template: chunks fetched on first touch into a
+//! node-local cache, a per-child copy-on-write rootfs, background prefetch
+//! and hydration, and the registry the controller drives.
+//!
+//! Layout under the lazy root (one directory per tag):
+//!
+//! ```text
+//! <lazy_root>/<tag>/manifest.json   the template's index
+//! <lazy_root>/<tag>/vmstate         fetched whole at register
+//! <lazy_root>/<tag>/cache/          memory.bin + rootfs.ext4, sparse, filled chunk by chunk
+//! <lazy_root>/<tag>/clones/         per-child rootfs deltas (sparse)
+//! <lazy_root>/<tag>/mnt/            the FUSE view: memory.bin, rootfs.ext4, clones/
+//! <lazy_root>/<tag>/complete        written once every chunk is in cache/
+//! ```
+//!
+//! The tag's `snapshot.json` points Firecracker's memory at `mnt/memory.bin`
+//! and the rootfs path baked in the vmstate is a symlink to
+//! `mnt/rootfs.ext4`. Once the cache holds every chunk, both are switched to
+//! the plain files in `cache/`, so later children take the ordinary local
+//! path (reflinked rootfs, page-cache-shared memory) with no FUSE in the way.
+//! Children started before the switch keep their FUSE-backed files for life.
+
+use crate::{decode_chunk, LazyFile, LazyManifest, Prefetch, MANIFEST, VMSTATE};
+use anyhow::{bail, Context, Result};
+use serde::Serialize;
+use std::collections::HashMap;
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::{Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+/// Copy-on-write granularity of a child's rootfs delta.
+pub const CLONE_BLOCK: u64 = 4096;
+
+/// Threads fetching the recorded prefetch list. High: these are the chunks
+/// the guest is about to fault on.
+const PREFETCH_THREADS: usize = 16;
+/// Threads hydrating the rest once prefetch is done. Low, so demand faults
+/// keep most of the node's bandwidth.
+const HYDRATE_THREADS: usize = 4;
+/// Attempts per chunk read before the read fails with EIO.
+const FETCH_ATTEMPTS: u32 = 4;
+
+/// Where chunk bytes come from: the template's store directory.
+pub trait Objects: Send + Sync {
+    /// The whole object.
+    fn get(&self, object: &str) -> Result<Vec<u8>>;
+    /// `len` bytes at `offset` of the object.
+    fn get_range(&self, object: &str, offset: u64, len: u32) -> Result<Vec<u8>>;
+}
+
+/// Objects behind presigned GET URLs, one per object name. The caller
+/// (urun-python, which holds the store credentials) presigns them; forkd
+/// never sees a store key. [`HttpObjects::set_urls`] refreshes them.
+pub struct HttpObjects {
+    urls: RwLock<HashMap<String, String>>,
+    agent: ureq::Agent,
+}
+
+impl HttpObjects {
+    pub fn new(urls: HashMap<String, String>) -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(5))
+            .timeout_read(Duration::from_secs(30))
+            .max_idle_connections_per_host(64)
+            .build();
+        Self {
+            urls: RwLock::new(urls),
+            agent,
+        }
+    }
+
+    pub fn set_urls(&self, urls: HashMap<String, String>) {
+        *self.urls.write().unwrap() = urls;
+    }
+
+    fn url(&self, object: &str) -> Result<String> {
+        self.urls
+            .read()
+            .unwrap()
+            .get(object)
+            .cloned()
+            .with_context(|| format!("no URL for lazy object {object}"))
+    }
+
+    fn read_body(resp: ureq::Response, cap: usize) -> Result<Vec<u8>> {
+        let mut buf = Vec::with_capacity(cap);
+        std::io::Read::read_to_end(&mut resp.into_reader(), &mut buf)?;
+        Ok(buf)
+    }
+}
+
+impl Objects for HttpObjects {
+    fn get(&self, object: &str) -> Result<Vec<u8>> {
+        let resp = self
+            .agent
+            .get(&self.url(object)?)
+            .call()
+            .with_context(|| format!("GET {object}"))?;
+        Self::read_body(resp, 1 << 20)
+    }
+
+    fn get_range(&self, object: &str, offset: u64, len: u32) -> Result<Vec<u8>> {
+        let range = format!("bytes={}-{}", offset, offset + len as u64 - 1);
+        let resp = self
+            .agent
+            .get(&self.url(object)?)
+            .set("Range", &range)
+            .call()
+            .with_context(|| format!("GET {object} {range}"))?;
+        if resp.status() != 206 {
+            bail!("GET {object} {range}: status {} (want 206)", resp.status());
+        }
+        let body = Self::read_body(resp, len as usize)?;
+        if body.len() != len as usize {
+            bail!("GET {object} {range}: {} bytes (want {len})", body.len());
+        }
+        Ok(body)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    Demand,
+    Prefetch,
+    Hydrate,
+}
+
+const ABSENT: u8 = 0;
+const FETCHING: u8 = 1;
+const PRESENT: u8 = 2;
+
+/// One lazily filled file: a sparse cache file plus per-chunk state.
+pub struct Source {
+    pub kind: Kind,
+    file: LazyFile,
+    chunk_size: u64,
+    cache: File,
+    cache_path: PathBuf,
+    state: Vec<AtomicU8>,
+    touched: Vec<AtomicBool>,
+    missing: AtomicUsize,
+    lock: Mutex<()>,
+    cv: Condvar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Memory,
+    Rootfs,
+}
+
+impl Source {
+    fn open(kind: Kind, file: LazyFile, chunk_size: u64, cache_path: PathBuf) -> Result<Self> {
+        let cache = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&cache_path)
+            .with_context(|| format!("create cache {}", cache_path.display()))?;
+        cache.set_len(file.size)?;
+        let state: Vec<AtomicU8> = file
+            .chunks
+            .iter()
+            .map(|c| AtomicU8::new(if c.is_some() { ABSENT } else { PRESENT }))
+            .collect();
+        let missing = file.chunks.iter().filter(|c| c.is_some()).count();
+        let touched = (0..file.chunks.len())
+            .map(|_| AtomicBool::new(false))
+            .collect();
+        Ok(Self {
+            kind,
+            file,
+            chunk_size,
+            cache,
+            cache_path,
+            state,
+            touched,
+            missing: AtomicUsize::new(missing),
+            lock: Mutex::new(()),
+            cv: Condvar::new(),
+        })
+    }
+
+    pub fn size(&self) -> u64 {
+        self.file.size
+    }
+
+    pub fn chunks(&self) -> usize {
+        self.file.chunks.len()
+    }
+
+    fn is_present(&self, idx: usize) -> bool {
+        self.state[idx].load(Ordering::Acquire) == PRESENT
+    }
+
+    /// Make chunk `idx` present in the cache, fetching it if nobody has.
+    /// Concurrent callers for one chunk share one fetch.
+    fn ensure(
+        &self,
+        idx: usize,
+        why: Why,
+        objects: &dyn Objects,
+        stats: &Stats,
+    ) -> std::io::Result<()> {
+        loop {
+            match self.state[idx].load(Ordering::Acquire) {
+                PRESENT => return Ok(()),
+                ABSENT => {
+                    if self.state[idx]
+                        .compare_exchange(ABSENT, FETCHING, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    let r = self.fetch(idx, why, objects, stats);
+                    let next = if r.is_ok() { PRESENT } else { ABSENT };
+                    if r.is_ok() {
+                        self.missing.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    self.state[idx].store(next, Ordering::Release);
+                    let _g = self.lock.lock().unwrap();
+                    self.cv.notify_all();
+                    return r.map_err(|e| {
+                        tracing::error!(kind = ?self.kind, chunk = idx, error = %format!("{e:#}"), "lazy chunk fetch failed");
+                        std::io::Error::from_raw_os_error(libc::EIO)
+                    });
+                }
+                _ => {
+                    let g = self.lock.lock().unwrap();
+                    let _g = self
+                        .cv
+                        .wait_while(g, |_| self.state[idx].load(Ordering::Acquire) == FETCHING)
+                        .unwrap();
+                }
+            }
+        }
+    }
+
+    fn fetch(&self, idx: usize, why: Why, objects: &dyn Objects, stats: &Stats) -> Result<()> {
+        let c = self.file.chunks[idx].expect("only stored chunks are fetched");
+        let raw_len = self.file.chunk_len(self.chunk_size, idx) as usize;
+        let mut last = None;
+        for attempt in 0..FETCH_ATTEMPTS {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(100 << attempt));
+            }
+            match objects
+                .get_range(&self.file.object, c.offset, c.len)
+                .and_then(|frame| decode_chunk(&frame, raw_len))
+            {
+                Ok(data) => {
+                    self.cache
+                        .write_all_at(&data, idx as u64 * self.chunk_size)
+                        .with_context(|| format!("write {}", self.cache_path.display()))?;
+                    stats.add(why, c.len as u64);
+                    return Ok(());
+                }
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.unwrap().context(format!(
+            "{:?} chunk {idx} after {FETCH_ATTEMPTS} attempts",
+            self.kind
+        )))
+    }
+
+    /// Read `[offset, offset+len)` (clamped to the file), fetching what is
+    /// missing. Every chunk read on this path is recorded in the trace.
+    fn read(&self, offset: u64, len: u64, tag: &LazyTag) -> std::io::Result<Vec<u8>> {
+        let end = (offset + len).min(self.file.size);
+        if offset >= end {
+            return Ok(Vec::new());
+        }
+        let first = (offset / self.chunk_size) as usize;
+        let last = ((end - 1) / self.chunk_size) as usize;
+        for idx in first..=last {
+            if !self.touched[idx].swap(true, Ordering::AcqRel) {
+                tag.trace.lock().unwrap().push((self.kind, idx as u32));
+            }
+            self.ensure(idx, Why::Demand, tag.objects.as_ref(), &tag.stats)?;
+        }
+        let mut buf = vec![0u8; (end - offset) as usize];
+        self.cache.read_exact_at(&mut buf, offset)?;
+        Ok(buf)
+    }
+}
+
+#[derive(Default)]
+pub struct Stats {
+    pub demand_bytes: AtomicU64,
+    pub prefetch_bytes: AtomicU64,
+    pub hydrate_bytes: AtomicU64,
+}
+
+impl Stats {
+    fn add(&self, why: Why, n: u64) {
+        match why {
+            Why::Demand => &self.demand_bytes,
+            Why::Prefetch => &self.prefetch_bytes,
+            Why::Hydrate => &self.hydrate_bytes,
+        }
+        .fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// A child's writable rootfs: reads fall through to the lazy base for every
+/// block the child has not written; writes land in a sparse local delta.
+pub struct ChildDisk {
+    pub name: String,
+    delta: File,
+    delta_path: PathBuf,
+    size: u64,
+    written: Mutex<Vec<u64>>,
+}
+
+impl ChildDisk {
+    fn is_written(bits: &[u64], block: u64) -> bool {
+        bits[(block / 64) as usize] & (1 << (block % 64)) != 0
+    }
+
+    fn mark(bits: &mut [u64], block: u64) {
+        bits[(block / 64) as usize] |= 1 << (block % 64);
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LazyStatus {
+    pub tag: String,
+    /// `serving`: chunks still come from the store on demand.
+    /// `local`: every chunk is on the node; new children use plain files.
+    pub state: &'static str,
+    pub fetched_bytes: u64,
+    pub demand_bytes: u64,
+    pub prefetch_bytes: u64,
+    pub hydrate_bytes: u64,
+    pub hydrated_chunks: u64,
+    pub total_chunks: u64,
+    pub stored_bytes: u64,
+    pub registered_ms_ago: u64,
+}
+
+/// One served template.
+pub struct LazyTag {
+    pub name: String,
+    pub dir: PathBuf,
+    pub manifest: LazyManifest,
+    pub memory: Source,
+    pub rootfs: Option<Source>,
+    objects: Arc<dyn Objects>,
+    pub stats: Stats,
+    trace: Mutex<Vec<(Kind, u32)>>,
+    clones: Mutex<HashMap<String, Arc<ChildDisk>>>,
+    complete: AtomicBool,
+    registered: Instant,
+    /// Run once every chunk is cached (switch the tag to plain files).
+    on_complete: Mutex<Option<CompletionHook>>,
+}
+
+type CompletionHook = Box<dyn FnOnce(&LazyTag) + Send>;
+
+impl LazyTag {
+    /// Open the cache for `manifest` under `dir` (created fresh).
+    pub fn open(
+        name: &str,
+        dir: &Path,
+        manifest: LazyManifest,
+        objects: Arc<dyn Objects>,
+    ) -> Result<Arc<Self>> {
+        let cache = dir.join("cache");
+        let clones = dir.join("clones");
+        std::fs::create_dir_all(&cache)?;
+        std::fs::create_dir_all(&clones)?;
+        let memory = Source::open(
+            Kind::Memory,
+            manifest.memory.clone(),
+            manifest.chunk_size,
+            cache.join("memory.bin"),
+        )?;
+        let rootfs = manifest
+            .rootfs
+            .clone()
+            .map(|f| {
+                Source::open(
+                    Kind::Rootfs,
+                    f,
+                    manifest.chunk_size,
+                    cache.join("rootfs.ext4"),
+                )
+            })
+            .transpose()?;
+        Ok(Arc::new(Self {
+            name: name.to_string(),
+            dir: dir.to_path_buf(),
+            manifest,
+            memory,
+            rootfs,
+            objects,
+            stats: Stats::default(),
+            trace: Mutex::new(Vec::new()),
+            clones: Mutex::new(HashMap::new()),
+            complete: AtomicBool::new(false),
+            registered: Instant::now(),
+            on_complete: Mutex::new(None),
+        }))
+    }
+
+    pub fn source(&self, kind: Kind) -> Option<&Source> {
+        match kind {
+            Kind::Memory => Some(&self.memory),
+            Kind::Rootfs => self.rootfs.as_ref(),
+        }
+    }
+
+    fn sources(&self) -> impl Iterator<Item = &Source> {
+        std::iter::once(&self.memory).chain(self.rootfs.as_ref())
+    }
+
+    pub fn read(&self, kind: Kind, offset: u64, len: u64) -> std::io::Result<Vec<u8>> {
+        let src = self
+            .source(kind)
+            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT))?;
+        src.read(offset, len, self)
+    }
+
+    /// The chunks read on the demand path, in first-touch order: what a
+    /// publish records as the template's prefetch list.
+    pub fn trace(&self) -> Prefetch {
+        let mut p = Prefetch::default();
+        for &(kind, idx) in self.trace.lock().unwrap().iter() {
+            match kind {
+                Kind::Memory => p.memory.push(idx),
+                Kind::Rootfs => p.rootfs.push(idx),
+            }
+        }
+        p
+    }
+
+    pub fn status(&self) -> LazyStatus {
+        let total: usize = self
+            .sources()
+            .map(|s| s.file.chunks.iter().filter(|c| c.is_some()).count())
+            .sum();
+        let missing: usize = self
+            .sources()
+            .map(|s| s.missing.load(Ordering::Acquire))
+            .sum();
+        let d = self.stats.demand_bytes.load(Ordering::Relaxed);
+        let p = self.stats.prefetch_bytes.load(Ordering::Relaxed);
+        let h = self.stats.hydrate_bytes.load(Ordering::Relaxed);
+        LazyStatus {
+            tag: self.name.clone(),
+            state: if self.complete.load(Ordering::Acquire) {
+                "local"
+            } else {
+                "serving"
+            },
+            fetched_bytes: d + p + h,
+            demand_bytes: d,
+            prefetch_bytes: p,
+            hydrate_bytes: h,
+            hydrated_chunks: (total - missing) as u64,
+            total_chunks: total as u64,
+            stored_bytes: self.sources().map(|s| s.file.stored_bytes()).sum(),
+            registered_ms_ago: self.registered.elapsed().as_millis() as u64,
+        }
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.complete.load(Ordering::Acquire)
+    }
+
+    // ---- per-child copy-on-write rootfs ----
+
+    pub fn clone_create(&self, name: &str) -> std::io::Result<Arc<ChildDisk>> {
+        let base = self
+            .rootfs
+            .as_ref()
+            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT))?;
+        let mut clones = self.clones.lock().unwrap();
+        if clones.contains_key(name) {
+            return Err(std::io::Error::from_raw_os_error(libc::EEXIST));
+        }
+        let delta_path = self.dir.join("clones").join(name);
+        let delta = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&delta_path)?;
+        delta.set_len(base.size())?;
+        let blocks = base.size().div_ceil(CLONE_BLOCK);
+        let c = Arc::new(ChildDisk {
+            name: name.to_string(),
+            delta,
+            delta_path,
+            size: base.size(),
+            written: Mutex::new(vec![0u64; blocks.div_ceil(64) as usize]),
+        });
+        clones.insert(name.to_string(), c.clone());
+        Ok(c)
+    }
+
+    pub fn clone_get(&self, name: &str) -> Option<Arc<ChildDisk>> {
+        self.clones.lock().unwrap().get(name).cloned()
+    }
+
+    pub fn clone_names(&self) -> Vec<String> {
+        let mut v: Vec<_> = self.clones.lock().unwrap().keys().cloned().collect();
+        v.sort();
+        v
+    }
+
+    pub fn clone_remove(&self, name: &str) -> std::io::Result<()> {
+        let c = self
+            .clones
+            .lock()
+            .unwrap()
+            .remove(name)
+            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT))?;
+        let _ = std::fs::remove_file(&c.delta_path);
+        Ok(())
+    }
+
+    pub fn clone_read(&self, c: &ChildDisk, offset: u64, len: u64) -> std::io::Result<Vec<u8>> {
+        let end = (offset + len).min(c.size);
+        if offset >= end {
+            return Ok(Vec::new());
+        }
+        let bits = c.written.lock().unwrap().clone();
+        let mut out = Vec::with_capacity((end - offset) as usize);
+        let mut pos = offset;
+        while pos < end {
+            let written = ChildDisk::is_written(&bits, pos / CLONE_BLOCK);
+            // Extend the run while blocks keep the same written-ness.
+            let mut run_end = ((pos / CLONE_BLOCK) + 1) * CLONE_BLOCK;
+            while run_end < end && ChildDisk::is_written(&bits, run_end / CLONE_BLOCK) == written {
+                run_end += CLONE_BLOCK;
+            }
+            let run_end = run_end.min(end);
+            if written {
+                let mut buf = vec![0u8; (run_end - pos) as usize];
+                c.delta.read_exact_at(&mut buf, pos)?;
+                out.extend_from_slice(&buf);
+            } else {
+                out.extend(self.read(Kind::Rootfs, pos, run_end - pos)?);
+            }
+            pos = run_end;
+        }
+        Ok(out)
+    }
+
+    pub fn clone_write(&self, c: &ChildDisk, offset: u64, data: &[u8]) -> std::io::Result<usize> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let end = offset + data.len() as u64;
+        if end > c.size {
+            return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
+        }
+        let mut bits = c.written.lock().unwrap();
+        let first = offset / CLONE_BLOCK;
+        let last = (end - 1) / CLONE_BLOCK;
+        // A block the write covers only in part keeps the base's bytes in
+        // the rest of it: copy the base block into the delta first.
+        for block in [first, last] {
+            let start = block * CLONE_BLOCK;
+            let stop = (start + CLONE_BLOCK).min(c.size);
+            let partial = offset > start || end < stop;
+            if partial && !ChildDisk::is_written(&bits, block) {
+                let base = self.read(Kind::Rootfs, start, stop - start)?;
+                c.delta.write_all_at(&base, start)?;
+                ChildDisk::mark(&mut bits, block);
+            }
+        }
+        c.delta.write_all_at(data, offset)?;
+        for block in first..=last {
+            ChildDisk::mark(&mut bits, block);
+        }
+        Ok(data.len())
+    }
+
+    pub fn clone_sync(&self, c: &ChildDisk) -> std::io::Result<()> {
+        c.delta.sync_data()
+    }
+
+    /// `SEEK_DATA` / `SEEK_HOLE` at chunk granularity: a chunk is data when
+    /// the template stores it or (for a child's disk) the child wrote into
+    /// it. Lets a sparse-aware copy of a child's disk (a pause) skip the
+    /// zero chunks instead of reading 40 GiB through the view.
+    pub fn seek(
+        &self,
+        kind: Kind,
+        child: Option<&ChildDisk>,
+        offset: u64,
+        whence: i32,
+    ) -> std::io::Result<u64> {
+        let src = self
+            .source(kind)
+            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT))?;
+        let size = src.size();
+        if offset >= size {
+            return Err(std::io::Error::from_raw_os_error(libc::ENXIO));
+        }
+        let cs = self.manifest.chunk_size;
+        let bits = child.map(|c| c.written.lock().unwrap().clone());
+        let has_data = |idx: usize| {
+            if src.file.chunks[idx].is_some() {
+                return true;
+            }
+            let Some(bits) = &bits else { return false };
+            let first = idx as u64 * cs / CLONE_BLOCK;
+            let last = ((idx as u64 + 1) * cs).min(size).div_ceil(CLONE_BLOCK);
+            (first..last).any(|b| ChildDisk::is_written(bits, b))
+        };
+        let start = (offset / cs) as usize;
+        let want_data = match whence {
+            libc::SEEK_DATA => true,
+            libc::SEEK_HOLE => false,
+            _ => return Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
+        };
+        match (start..src.chunks()).find(|&i| has_data(i) == want_data) {
+            Some(i) => Ok(offset.max(i as u64 * cs)),
+            None if want_data => Err(std::io::Error::from_raw_os_error(libc::ENXIO)),
+            None => Ok(size),
+        }
+    }
+
+    // ---- background fill ----
+
+    /// Fetch the prefetch list, then every other stored chunk, then mark
+    /// the tag complete and run the completion hook.
+    pub fn start_background(self: &Arc<Self>, on_complete: CompletionHook) {
+        *self.on_complete.lock().unwrap() = Some(on_complete);
+        let tag = self.clone();
+        std::thread::Builder::new()
+            .name(format!("lazy-fill-{}", self.name))
+            .spawn(move || tag.fill())
+            .expect("spawn lazy fill thread");
+    }
+
+    fn fill(self: Arc<Self>) {
+        let t0 = Instant::now();
+        let mut list: Vec<(Kind, usize)> = Vec::new();
+        list.extend(
+            self.manifest
+                .prefetch
+                .memory
+                .iter()
+                .map(|&i| (Kind::Memory, i as usize)),
+        );
+        list.extend(
+            self.manifest
+                .prefetch
+                .rootfs
+                .iter()
+                .map(|&i| (Kind::Rootfs, i as usize)),
+        );
+        self.run_pool(&list, Why::Prefetch, PREFETCH_THREADS);
+        tracing::info!(
+            tag = %self.name,
+            chunks = list.len(),
+            bytes = self.stats.prefetch_bytes.load(Ordering::Relaxed),
+            ms = t0.elapsed().as_millis() as u64,
+            "lazy prefetch done"
+        );
+        let mut all = Vec::new();
+        for s in self.sources() {
+            all.extend(
+                (0..s.chunks())
+                    .filter(|&i| !s.is_present(i))
+                    .map(|i| (s.kind, i)),
+            );
+        }
+        // Rounds, because a chunk whose fetch failed goes back to ABSENT.
+        for round in 0..3 {
+            self.run_pool(&all, Why::Hydrate, HYDRATE_THREADS);
+            all.retain(|&(k, i)| !self.source(k).unwrap().is_present(i));
+            if all.is_empty() {
+                break;
+            }
+            tracing::warn!(tag = %self.name, round, missing = all.len(), "lazy hydration left chunks missing; retrying");
+            std::thread::sleep(Duration::from_secs(5));
+        }
+        if !all.is_empty() {
+            tracing::error!(tag = %self.name, missing = all.len(), "lazy hydration gave up; the tag keeps serving on demand");
+            return;
+        }
+        for s in self.sources() {
+            if let Err(e) = s.cache.sync_all() {
+                tracing::error!(tag = %self.name, error = %e, "fsync lazy cache; not switching to local");
+                return;
+            }
+        }
+        self.complete.store(true, Ordering::Release);
+        tracing::info!(
+            tag = %self.name,
+            fetched = self.status().fetched_bytes,
+            ms = t0.elapsed().as_millis() as u64,
+            "lazy template fully on the node"
+        );
+        if let Some(hook) = self.on_complete.lock().unwrap().take() {
+            hook(&self);
+        }
+    }
+
+    fn run_pool(&self, list: &[(Kind, usize)], why: Why, threads: usize) {
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(kind, idx)) = list.get(i) else {
+                        return;
+                    };
+                    let src = self.source(kind).unwrap();
+                    let _ = src.ensure(idx, why, self.objects.as_ref(), &self.stats);
+                });
+            }
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Registry: what the controller drives.
+// ---------------------------------------------------------------------------
+
+/// All lazily served tags of one daemon.
+pub struct LazyRoot {
+    snapshot_root: PathBuf,
+    lazy_root: PathBuf,
+    tags: Mutex<HashMap<String, Served>>,
+    /// Serializes registrations (each one is a few small fetches).
+    register_lock: Mutex<()>,
+}
+
+struct Served {
+    tag: Arc<LazyTag>,
+    objects: Arc<HttpObjects>,
+    _mount: fuser::BackgroundSession,
+}
+
+impl LazyRoot {
+    /// `lazy_root` must be on the same filesystem as the daemon's temp dir
+    /// so a hydrated rootfs reflinks into child backings.
+    pub fn new(snapshot_root: PathBuf, lazy_root: PathBuf) -> Self {
+        Self {
+            snapshot_root,
+            lazy_root,
+            tags: Mutex::new(HashMap::new()),
+            register_lock: Mutex::new(()),
+        }
+    }
+
+    pub fn lazy_root(&self) -> &Path {
+        &self.lazy_root
+    }
+
+    /// Daemon start: a lazy tag whose cache was not complete cannot be
+    /// served by this process (its FUSE view died with the last one), so
+    /// remove it; the next create re-registers it. Complete tags already
+    /// point at plain files and stay.
+    pub fn sweep(&self) {
+        let Ok(rd) = std::fs::read_dir(&self.lazy_root) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let dir = entry.path();
+            let Some(tag) = dir.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
+                continue;
+            };
+            detach(&dir.join("mnt"));
+            if dir.join("complete").exists() {
+                continue;
+            }
+            tracing::warn!(tag = %tag, "removing incomplete lazy tag left by a previous daemon");
+            self.remove_tag_files(&tag, &dir);
+        }
+    }
+
+    fn remove_tag_files(&self, tag: &str, dir: &Path) {
+        let snap_dir = self.snapshot_root.join(tag);
+        if snapshot_points_into(&snap_dir, dir) {
+            let _ = std::fs::remove_dir_all(&snap_dir);
+        }
+        if let Ok(m) = crate::read_manifest(&dir.join(MANIFEST)) {
+            if let Some(target) = m.rootfs_target {
+                if std::fs::read_link(&target)
+                    .map(|t| t.starts_with(dir))
+                    .unwrap_or(false)
+                {
+                    let _ = std::fs::remove_file(&target);
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    pub fn status(&self, tag: &str) -> Option<LazyStatus> {
+        self.tags.lock().unwrap().get(tag).map(|s| s.tag.status())
+    }
+
+    pub fn trace(&self, tag: &str) -> Option<Prefetch> {
+        self.tags.lock().unwrap().get(tag).map(|s| s.tag.trace())
+    }
+
+    /// Serve `tag` from the store objects behind `urls` (object name →
+    /// presigned GET URL). Fetches the manifest and vmstate only, mounts
+    /// the FUSE view, writes the tag's `snapshot.json`, points the vmstate's
+    /// rootfs path at the view, and starts prefetch + hydration. Returns as
+    /// soon as the tag is spawnable. Re-registering a served tag refreshes
+    /// its URLs.
+    pub fn register(&self, tag: &str, urls: HashMap<String, String>) -> Result<LazyStatus> {
+        let _g = self.register_lock.lock().unwrap();
+        let snap_dir = self.snapshot_root.join(tag);
+        let dir = self.lazy_root.join(tag);
+        if let Some(s) = self.tags.lock().unwrap().get(tag) {
+            if snap_dir.exists() {
+                s.objects.set_urls(urls);
+                return Ok(s.tag.status());
+            }
+        }
+        // A tag deleted since it was served: drop the old view first.
+        if let Some(old) = self.tags.lock().unwrap().remove(tag) {
+            drop(old);
+            self.remove_tag_files(tag, &dir);
+        }
+        if snap_dir.exists()
+            && (dir.join("complete").exists() || !snapshot_points_into(&snap_dir, &dir))
+        {
+            // Already on the node as plain files.
+            return Ok(LazyStatus {
+                tag: tag.to_string(),
+                state: "local",
+                fetched_bytes: 0,
+                demand_bytes: 0,
+                prefetch_bytes: 0,
+                hydrate_bytes: 0,
+                hydrated_chunks: 0,
+                total_chunks: 0,
+                stored_bytes: 0,
+                registered_ms_ago: 0,
+            });
+        }
+        if dir.exists() {
+            detach(&dir.join("mnt"));
+            self.remove_tag_files(tag, &dir);
+        }
+        let t0 = Instant::now();
+        let objects = Arc::new(HttpObjects::new(urls));
+        let raw = objects.get(MANIFEST).context("fetch lazy manifest")?;
+        let manifest: crate::LazyManifest =
+            serde_json::from_slice(&raw).context("parse lazy manifest")?;
+        manifest.validate()?;
+        let target = manifest
+            .rootfs_target
+            .clone()
+            .map(|t| self.check_rootfs_target(&t))
+            .transpose()?;
+        std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+        std::fs::write(dir.join(MANIFEST), &raw)?;
+        let vmstate = objects.get(VMSTATE).context("fetch vmstate")?;
+        std::fs::write(dir.join(VMSTATE), &vmstate)?;
+        let meta_bytes = (raw.len() + vmstate.len()) as u64;
+
+        let lazy = LazyTag::open(tag, &dir, manifest, objects.clone())?;
+        let mnt = dir.join("mnt");
+        std::fs::create_dir_all(&mnt)?;
+        let mount = crate::fuse::mount(lazy.clone(), &mnt).context("mount lazy FUSE view")?;
+
+        if let Some(target) = &target {
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            replace_symlink(&mnt.join("rootfs.ext4"), target)?;
+        }
+        write_snapshot_json(
+            &snap_dir,
+            &dir.join(VMSTATE),
+            &mnt.join("memory.bin"),
+            target.as_deref(),
+        )?;
+
+        let snapshot_root = self.snapshot_root.clone();
+        let done_tag = tag.to_string();
+        let done_dir = dir.clone();
+        let done_target = target.clone();
+        lazy.start_background(Box::new(move |t: &LazyTag| {
+            let r = (|| -> Result<()> {
+                let cache = done_dir.join("cache");
+                if let Some(target) = &done_target {
+                    replace_symlink(&cache.join("rootfs.ext4"), target)?;
+                }
+                write_snapshot_json(
+                    &snapshot_root.join(&done_tag),
+                    &done_dir.join(VMSTATE),
+                    &cache.join("memory.bin"),
+                    done_target.as_deref(),
+                )?;
+                std::fs::write(done_dir.join("complete"), b"")?;
+                Ok(())
+            })();
+            match r {
+                Ok(()) => tracing::info!(tag = %t.name, "lazy tag switched to its local files"),
+                Err(e) => tracing::error!(tag = %t.name, error = %format!("{e:#}"), "switch lazy tag to local files"),
+            }
+        }));
+        let mut status = lazy.status();
+        status.fetched_bytes += meta_bytes;
+        tracing::info!(
+            tag = %tag,
+            ms = t0.elapsed().as_millis() as u64,
+            meta_bytes,
+            stored_bytes = status.stored_bytes,
+            prefetch_chunks = lazy.manifest.prefetch.memory.len() + lazy.manifest.prefetch.rootfs.len(),
+            "lazy template registered"
+        );
+        self.tags.lock().unwrap().insert(
+            tag.to_string(),
+            Served {
+                tag: lazy,
+                objects,
+                _mount: mount,
+            },
+        );
+        Ok(status)
+    }
+
+    /// The rootfs path baked into the vmstate must stay inside forkd's own
+    /// trees, and must not clobber a real file someone else placed there.
+    fn check_rootfs_target(&self, target: &Path) -> Result<PathBuf> {
+        if !target.is_absolute()
+            || target
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        {
+            bail!(
+                "lazy manifest rootfs_target {} must be absolute with no `..`",
+                target.display()
+            );
+        }
+        let data_dir = self
+            .snapshot_root
+            .parent()
+            .unwrap_or(&self.snapshot_root)
+            .to_path_buf();
+        let roots = [
+            data_dir,
+            PathBuf::from("/var/lib/forkd"),
+            PathBuf::from("/var/cache/forkd"),
+        ];
+        if !roots.iter().any(|r| target.starts_with(r)) {
+            bail!(
+                "lazy manifest rootfs_target {} is outside forkd's data dirs",
+                target.display()
+            );
+        }
+        match std::fs::symlink_metadata(target) {
+            // A dangling link (a swept lazy tag) is ours to replace; a live
+            // one belongs to another tag baked with the same path.
+            Ok(m) if m.file_type().is_symlink() && !target.exists() => {}
+            Ok(_) => return Err(TargetOccupied(target.to_path_buf()).into()),
+            Err(_) => {}
+        }
+        Ok(target.to_path_buf())
+    }
+}
+
+/// The rootfs path baked in the template's vmstate already holds another
+/// file (a whole-pack unpack, or another tag baked with the same path).
+/// The lazy view never replaces it; the caller pulls the whole pack instead.
+#[derive(Debug)]
+pub struct TargetOccupied(pub PathBuf);
+
+impl std::fmt::Display for TargetOccupied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "rootfs path {} baked in this template's vmstate is already in use; \
+             not replacing it with a lazy view",
+            self.0.display()
+        )
+    }
+}
+
+impl std::error::Error for TargetOccupied {}
+
+/// True when `snap_dir/snapshot.json` names a memory file under `lazy_dir`.
+fn snapshot_points_into(snap_dir: &Path, lazy_dir: &Path) -> bool {
+    std::fs::read(snap_dir.join("snapshot.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .and_then(|v| {
+            v["memory"]
+                .as_str()
+                .map(|m| Path::new(m).starts_with(lazy_dir))
+        })
+        .unwrap_or(false)
+}
+
+/// Atomically point `link` at `target`.
+fn replace_symlink(target: &Path, link: &Path) -> Result<()> {
+    let tmp = link.with_extension("forkd-lazy-tmp");
+    let _ = std::fs::remove_file(&tmp);
+    std::os::unix::fs::symlink(target, &tmp)
+        .with_context(|| format!("symlink {}", tmp.display()))?;
+    std::fs::rename(&tmp, link).with_context(|| format!("rename {}", link.display()))?;
+    Ok(())
+}
+
+/// Write the tag's `snapshot.json` (same fields as `forkd_vmm::Snapshot`).
+fn write_snapshot_json(
+    snap_dir: &Path,
+    vmstate: &Path,
+    memory: &Path,
+    rootfs: Option<&Path>,
+) -> Result<()> {
+    std::fs::create_dir_all(snap_dir)?;
+    let mut v = serde_json::json!({ "vmstate": vmstate, "memory": memory, "volumes": [] });
+    if let Some(r) = rootfs {
+        v["rootfs"] = serde_json::json!(r);
+    }
+    let path = snap_dir.join("snapshot.json");
+    let tmp = snap_dir.join("snapshot.json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&v)?)?;
+    std::fs::rename(&tmp, &path).with_context(|| format!("write {}", path.display()))?;
+    Ok(())
+}
+
+/// Lazily unmount a FUSE view left behind by a dead process.
+fn detach(mnt: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(mnt.as_os_str().as_bytes()) else {
+        return;
+    };
+    // SAFETY: umount2 on a NUL-terminated path; failure (not mounted) is fine.
+    unsafe {
+        libc::umount2(c.as_ptr(), libc::MNT_DETACH);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{pack_file, LazyManifest, SCHEMA};
+
+    /// Objects read from a local directory, counting bytes.
+    struct DirObjects {
+        dir: PathBuf,
+        bytes: AtomicU64,
+    }
+
+    impl Objects for DirObjects {
+        fn get(&self, object: &str) -> Result<Vec<u8>> {
+            let v = std::fs::read(self.dir.join(object))?;
+            self.bytes.fetch_add(v.len() as u64, Ordering::Relaxed);
+            Ok(v)
+        }
+        fn get_range(&self, object: &str, offset: u64, len: u32) -> Result<Vec<u8>> {
+            let f = File::open(self.dir.join(object))?;
+            let mut v = vec![0u8; len as usize];
+            f.read_exact_at(&mut v, offset)?;
+            self.bytes.fetch_add(len as u64, Ordering::Relaxed);
+            Ok(v)
+        }
+    }
+
+    fn data(len: usize, seed: u64) -> Vec<u8> {
+        // xorshift: incompressible-ish, so stored bytes ~ raw bytes.
+        let mut x = seed | 1;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect()
+    }
+
+    const CS: u64 = 64 * 1024;
+
+    fn fixture(dir: &Path) -> (Arc<LazyTag>, Arc<DirObjects>, Vec<u8>, Vec<u8>) {
+        let store = dir.join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        let mem = data(32 * CS as usize, 1);
+        let mut root = data(48 * CS as usize + 512, 2);
+        root[5 * CS as usize..9 * CS as usize].fill(0);
+        std::fs::write(dir.join("memory.bin"), &mem).unwrap();
+        std::fs::write(dir.join("rootfs.ext4"), &root).unwrap();
+        let m = pack_file(
+            &dir.join("memory.bin"),
+            &store.join("memory.chunks"),
+            "memory.chunks",
+            CS,
+            1,
+        )
+        .unwrap();
+        let r = pack_file(
+            &dir.join("rootfs.ext4"),
+            &store.join("rootfs.chunks"),
+            "rootfs.chunks",
+            CS,
+            1,
+        )
+        .unwrap();
+        let manifest = LazyManifest {
+            schema: SCHEMA,
+            tag: "t".into(),
+            chunk_size: CS,
+            rootfs_target: Some("/var/lib/forkd/t/rootfs.ext4".into()),
+            memory: m,
+            rootfs: Some(r),
+            prefetch: Prefetch::default(),
+        };
+        manifest.validate().unwrap();
+        let objects = Arc::new(DirObjects {
+            dir: store,
+            bytes: AtomicU64::new(0),
+        });
+        let tag = LazyTag::open("t", &dir.join("lazy"), manifest, objects.clone()).unwrap();
+        (tag, objects, mem, root)
+    }
+
+    #[test]
+    fn a_read_fetches_only_the_chunks_it_touches() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tag, objects, mem, root) = fixture(dir.path());
+        let stored = tag.status().stored_bytes;
+        // One page of memory and one block of rootfs: what a restore touches
+        // first. The rest of the template stays in the store.
+        let got = tag.read(Kind::Memory, 3 * CS + 100, 4096).unwrap();
+        assert_eq!(got, mem[(3 * CS + 100) as usize..][..4096]);
+        let got = tag.read(Kind::Rootfs, 10 * CS, 512).unwrap();
+        assert_eq!(got, root[(10 * CS) as usize..][..512]);
+        let fetched = objects.bytes.load(Ordering::Relaxed);
+        assert!(fetched > 0 && fetched <= 2 * CS + 1024, "fetched {fetched}");
+        assert!(
+            fetched * 20 < stored,
+            "fetched {fetched} of {stored} stored"
+        );
+        // A second read of the same chunk is served from the node cache.
+        tag.read(Kind::Memory, 3 * CS, CS).unwrap();
+        assert_eq!(objects.bytes.load(Ordering::Relaxed), fetched);
+        // Zero chunks are never fetched.
+        assert_eq!(
+            tag.read(Kind::Rootfs, 6 * CS, CS).unwrap(),
+            vec![0u8; CS as usize]
+        );
+        assert_eq!(objects.bytes.load(Ordering::Relaxed), fetched);
+        assert_eq!(
+            tag.trace(),
+            Prefetch {
+                memory: vec![3],
+                rootfs: vec![10, 6]
+            }
+        );
+    }
+
+    #[test]
+    fn a_read_across_chunks_and_past_the_end_matches_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tag, _o, _mem, root) = fixture(dir.path());
+        let off = 47 * CS + 7;
+        let got = tag.read(Kind::Rootfs, off, 3 * CS).unwrap();
+        assert_eq!(got, root[off as usize..]);
+        let got = tag.read(Kind::Rootfs, 4 * CS - 9, 2 * CS).unwrap();
+        assert_eq!(got, root[(4 * CS - 9) as usize..][..(2 * CS) as usize]);
+    }
+
+    #[test]
+    fn a_clone_keeps_its_writes_and_never_touches_the_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tag, _o, _mem, root) = fixture(dir.path());
+        let a = tag.clone_create("a").unwrap();
+        let b = tag.clone_create("b").unwrap();
+        // Unaligned write straddling two blocks.
+        let w = vec![0xabu8; 6000];
+        tag.clone_write(&a, 2 * CS + 1000, &w).unwrap();
+        let mut want = root.clone();
+        want[(2 * CS + 1000) as usize..][..6000].copy_from_slice(&w);
+        let got = tag.clone_read(&a, 2 * CS - 4096, 3 * 4096 + 8192).unwrap();
+        assert_eq!(got, want[(2 * CS - 4096) as usize..][..3 * 4096 + 8192]);
+        // The other clone and the base still read the original bytes.
+        assert_eq!(
+            tag.clone_read(&b, 2 * CS, CS).unwrap(),
+            root[(2 * CS) as usize..][..CS as usize]
+        );
+        assert_eq!(
+            tag.read(Kind::Rootfs, 2 * CS, CS).unwrap(),
+            root[(2 * CS) as usize..][..CS as usize]
+        );
+        // Whole file through the clone equals base + the write.
+        assert_eq!(tag.clone_read(&a, 0, root.len() as u64 + 10).unwrap(), want);
+        assert!(tag
+            .clone_write(&a, root.len() as u64 - 2, &[1, 2, 3])
+            .is_err());
+        tag.clone_remove("a").unwrap();
+        assert!(tag.clone_get("a").is_none());
+        assert!(tag.clone_create("b").is_err());
+    }
+
+    #[test]
+    fn seek_reports_stored_and_written_chunks_as_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tag, _o, _mem, _root) = fixture(dir.path());
+        // Rootfs chunks 5..9 are zero, so not stored.
+        assert_eq!(
+            tag.seek(Kind::Rootfs, None, 0, libc::SEEK_HOLE).unwrap(),
+            5 * CS
+        );
+        assert_eq!(
+            tag.seek(Kind::Rootfs, None, 5 * CS + 3, libc::SEEK_DATA)
+                .unwrap(),
+            9 * CS
+        );
+        assert_eq!(
+            tag.seek(Kind::Rootfs, None, 9 * CS + 3, libc::SEEK_DATA)
+                .unwrap(),
+            9 * CS + 3
+        );
+        let c = tag.clone_create("c").unwrap();
+        tag.clone_write(&c, 6 * CS + 10, &[7; 10]).unwrap();
+        assert_eq!(
+            tag.seek(Kind::Rootfs, Some(&c), 5 * CS, libc::SEEK_DATA)
+                .unwrap(),
+            6 * CS
+        );
+        assert_eq!(
+            tag.seek(Kind::Rootfs, Some(&c), 6 * CS, libc::SEEK_HOLE)
+                .unwrap(),
+            7 * CS
+        );
+        let size = tag.rootfs.as_ref().unwrap().size();
+        assert_eq!(
+            tag.seek(Kind::Rootfs, None, 10 * CS, libc::SEEK_HOLE)
+                .unwrap(),
+            size
+        );
+        assert!(tag.seek(Kind::Rootfs, None, size, libc::SEEK_DATA).is_err());
+    }
+
+    #[test]
+    fn hydration_fills_every_chunk_then_runs_the_hook() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tag, objects, mem, root) = fixture(dir.path());
+        let (tx, rx) = std::sync::mpsc::channel();
+        tag.start_background(Box::new(move |t: &LazyTag| {
+            tx.send(t.status().hydrated_chunks).unwrap()
+        }));
+        let hydrated = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert_eq!(hydrated, tag.status().total_chunks);
+        assert!(tag.is_complete());
+        assert_eq!(
+            objects.bytes.load(Ordering::Relaxed),
+            tag.status().stored_bytes
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("lazy/cache/memory.bin")).unwrap(),
+            mem
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("lazy/cache/rootfs.ext4")).unwrap(),
+            root
+        );
+    }
+}

@@ -1644,8 +1644,10 @@ fn load_paused_rebind_rootfs_and_resume(
         // packs) still restores a writable drive: clone the path the vmstate
         // reopened rather than let every child share it.
         let src = tag_rootfs.unwrap_or(&restored);
-        crate::chain::reflink_copy(src, backing)
-            .with_context(|| format!("child rootfs backing {}", backing.display()))?;
+        if !lazy_child_disk(src, backing)? {
+            crate::chain::reflink_copy(src, backing)
+                .with_context(|| format!("child rootfs backing {}", backing.display()))?;
+        }
         repoint_rootfs(sock, backing).with_context(|| {
             format!(
                 "re-point child rootfs at its own backing {} — refusing to resume a child \
@@ -1657,6 +1659,50 @@ fn load_paused_rebind_rootfs_and_resume(
     api_call(sock, "PATCH", "/vm", r#"{"state":"Resumed"}"#)
         .context("resume child after re-pointing its rootfs")?;
     Ok(!read_only)
+}
+
+/// Marker at the root of a lazy template's FUSE view (`forkd-lazy`).
+const LAZY_VIEW_MARKER: &str = ".forkd-lazy";
+
+/// Give a child of a lazily served template its own disk. The base rootfs
+/// there is a FUSE file that fetches chunks on first read: FICLONE cannot
+/// cross into it and a stream copy would pull the whole template. The view
+/// instead makes a copy-on-write disk for each file created in its
+/// `clones/` dir, so the child's backing is a symlink to one of those.
+/// Returns false (do the normal copy) when `src` is not in a lazy view.
+///
+/// [`Vm`]'s drop removes the symlink's target with it.
+fn lazy_child_disk(src: &Path, backing: &Path) -> Result<bool> {
+    let Ok(real) = std::fs::canonicalize(src) else {
+        return Ok(false);
+    };
+    let Some(view) = real.parent().filter(|v| v.join(LAZY_VIEW_MARKER).exists()) else {
+        return Ok(false);
+    };
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let disk = view.join("clones").join(format!(
+        "{}-{nanos}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&disk)
+        .with_context(|| format!("create lazy child disk {}", disk.display()))?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&disk, backing).with_context(|| {
+        format!(
+            "link child rootfs backing {} -> {}",
+            backing.display(),
+            disk.display()
+        )
+    })?;
+    Ok(true)
 }
 
 fn api_call(sock: &Path, method: &str, path: &str, body: &str) -> Result<()> {
@@ -2517,6 +2563,11 @@ impl Drop for Vm {
         // Reclaim this child's writable rootfs copy. Work dirs outlive their
         // VMs, so leaving it to the dir would leak a full rootfs per spawn.
         if let Some(backing) = self.backing.take() {
+            // A lazy template's child disk is a symlink into the view's
+            // `clones/` (see `lazy_child_disk`); unlinking the target frees it.
+            if let Ok(target) = std::fs::read_link(&backing) {
+                let _ = std::fs::remove_file(target);
+            }
             let _ = std::fs::remove_file(&backing);
         }
     }
@@ -3413,6 +3464,31 @@ mod tests {
                 "PATCH /vm"
             ]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn restore_gives_a_lazy_template_child_a_view_disk_not_a_copy() {
+        // A lazy template's view: marker, clones/, base rootfs; the tag's
+        // recorded rootfs path is a symlink into it.
+        let dir = std::env::temp_dir().join(format!("forkd-rebind-lazy-{}", std::process::id()));
+        let view = dir.join("view");
+        std::fs::create_dir_all(view.join("clones")).unwrap();
+        std::fs::write(view.join(LAZY_VIEW_MARKER), b"").unwrap();
+        std::fs::write(view.join("rootfs.ext4"), b"base").unwrap();
+        let target = dir.join("rootfs.ext4");
+        std::os::unix::fs::symlink(view.join("rootfs.ext4"), &target).unwrap();
+        let backing = dir.join("child-1.rootfs.ext4");
+        let fc = FakeFirecracker::start("lazy", target.to_str().unwrap(), false, true);
+        let used =
+            load_paused_rebind_rootfs_and_resume(&fc.sock, "{}", Some(&target), &backing).unwrap();
+        assert!(used);
+        let disk = std::fs::read_link(&backing).expect("backing is a link into the view");
+        let clones = std::fs::canonicalize(view.join("clones")).unwrap();
+        assert_eq!(disk.parent(), Some(clones.as_path()));
+        assert!(disk.exists(), "the view made the child's disk");
+        assert_eq!(fc.requests().last().map(String::as_str), Some("PATCH /vm"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

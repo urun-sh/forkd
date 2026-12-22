@@ -130,6 +130,10 @@ enum Cmd {
         /// need ≥2048, larger SciPy / LLM warmups may need more.
         #[arg(long)]
         mem_size_mib: Option<u32>,
+        /// Parent VM vCPU count. Default 2 (set by BootConfig). Fixed in
+        /// the snapshot: every child restored from it has this many.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=32))]
+        vcpus: Option<u32>,
         /// Keep `/tmp/forkd-parent-<tag>/` after snapshot (default: remove).
         /// Useful for inspecting the parent VM console log post-snapshot.
         #[arg(long)]
@@ -901,6 +905,7 @@ fn main() -> Result<()> {
             tap,
             boot_wait_secs,
             mem_size_mib,
+            vcpus,
             keep_workdir,
             volume,
         } => snapshot_cmd(
@@ -917,6 +922,7 @@ fn main() -> Result<()> {
             tap,
             boot_wait_secs,
             mem_size_mib,
+            vcpus,
             keep_workdir,
             volume,
         ),
@@ -2864,6 +2870,7 @@ fn from_image_cmd(
         Some(tap),
         boot_wait_secs,
         mem_size_mib,
+        None,       // vcpus
         false,      // keep_workdir
         Vec::new(), // volume_specs
     )?;
@@ -3192,6 +3199,7 @@ fn snapshot_cmd(
     tap: Option<String>,
     boot_wait_secs: u64,
     mem_size_mib: Option<u32>,
+    vcpus: Option<u32>,
     keep_workdir: bool,
     volume_specs: Vec<String>,
 ) -> Result<()> {
@@ -3412,6 +3420,10 @@ fn snapshot_cmd(
     if let Some(mib) = mem_size_mib {
         eprintln!("    memory: {mib} MiB (override; default is 512)");
         cfg.mem_size_mib = mib;
+    }
+    if let Some(n) = vcpus {
+        eprintln!("    vcpus: {n} (override; default is 2)");
+        cfg.vcpu_count = n;
     }
 
     if let Some(tap_name) = tap {

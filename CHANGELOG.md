@@ -6,6 +6,19 @@ Versioning](https://semver.org/spec/v2.0.0.html) once it reaches
 
 ## Unreleased
 
+### `forkd snapshot --vcpus`
+
+The parent VM always had 2 vCPUs. `--vcpus <1-32>` sets the count; the
+snapshot fixes it for every child restored from it. The default stays 2.
+
+### Guest kernel fragment for containers inside the guest
+
+`scripts/guest-kernel-containers.config` adds the netfilter matches and targets
+kube-proxy and Docker use (`comment`, `mark`, `statistic`, ...), for `kind` and
+Docker inside a microVM. Build it with
+`KERNEL_FRAGMENT=scripts/guest-kernel-containers.config`; the default kernel is
+unchanged.
+
 ### A diff BRANCH with a deleted chain head goes Full
 
 A diff BRANCH merges the dirty pages onto the previous BRANCH's `memory.bin`.

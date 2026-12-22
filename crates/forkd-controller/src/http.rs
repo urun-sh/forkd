@@ -2180,11 +2180,8 @@ async fn branch_sandbox(
                     // Diff path: take a Diff snapshot into a temp file,
                     // resume the source, then merge the diff onto the
                     // pre-copied snap_dir/memory.bin.
-                    let diff_path = std::env::temp_dir().join(format!(
-                        "forkd-branch-diff-{}-{}.bin",
-                        std::process::id(),
-                        unix_now()
-                    ));
+                    let diff_path = fresh_branch_diff_path(&snap_dir_for_task)
+                        .context("clear the branch's diff file")?;
                     let diff_start = std::time::Instant::now();
                     let diff_snap = vm
                         .snapshot_diff_to(
@@ -2627,6 +2624,16 @@ fn diff_base(
         }
         None => Some(source_tag_memory.to_path_buf()),
     }
+}
+
+/// The file a diff BRANCH (or workspace suspend) has Firecracker write its
+/// Diff snapshot to, before merging it onto `snap_dir/memory.bin`.
+fn fresh_branch_diff_path(_snap_dir: &std::path::Path) -> std::io::Result<PathBuf> {
+    Ok(std::env::temp_dir().join(format!(
+        "forkd-branch-diff-{}-{}.bin",
+        std::process::id(),
+        unix_now()
+    )))
 }
 
 fn branch_suffix() -> u16 {
@@ -3503,11 +3510,8 @@ async fn suspend_workspace(
                 .context("give the workspace state its own rootfs")?;
             let state_rootfs = rootfs_detour.as_ref().map(|d| d.path().to_path_buf());
             let snap = if diff_mode {
-                let diff_path = std::env::temp_dir().join(format!(
-                    "forkd-ws-diff-{}-{}.bin",
-                    std::process::id(),
-                    unix_now()
-                ));
+                let diff_path = fresh_branch_diff_path(&snap_dir_for_task)
+                    .context("clear the suspend's diff file")?;
                 let diff_snap = vm.snapshot_diff_to(
                     snap_dir_for_task.join("vmstate"),
                     diff_path.clone(),
@@ -4721,6 +4725,30 @@ mod tests {
         std::fs::write(&tag_mem, b"tag").unwrap();
         let deleted = td.path().join("ckpt-1-memory.bin");
         assert_eq!(diff_base(Some(&deleted), &tag_mem), None);
+    }
+
+    /// Two sandboxes on one node branch in the same second. Firecracker
+    /// writes a Diff's dirty pages into an existing file without
+    /// truncating it, so a shared diff file merges one sandbox's pages
+    /// into the other's memory.bin. Each branch's diff file must be its
+    /// own, inside the snapshot dir its branch slot holds, and must not
+    /// carry pages left there by an earlier attempt.
+    #[test]
+    fn branch_diff_files_of_concurrent_branches_never_collide() {
+        let td = tempfile::TempDir::new().unwrap();
+        let a = td.path().join("ckpt-a");
+        let b = td.path().join("ckpt-b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let pa = fresh_branch_diff_path(&a).unwrap();
+        let pb = fresh_branch_diff_path(&b).unwrap();
+        assert_ne!(pa, pb);
+        assert!(pa.starts_with(&a), "{pa:?} is outside {a:?}");
+        assert!(pb.starts_with(&b), "{pb:?} is outside {b:?}");
+
+        std::fs::write(&pa, b"pages of an earlier attempt").unwrap();
+        let again = fresh_branch_diff_path(&a).unwrap();
+        assert!(!again.exists(), "stale diff file at {again:?}");
     }
 
     #[tokio::test]

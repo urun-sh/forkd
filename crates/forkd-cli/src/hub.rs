@@ -2505,6 +2505,27 @@ mod tests {
         assert!(res.is_err(), "pack into a full disk reported success");
     }
 
+    /// As above, for a chained snapshot's v2 pack.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn chain_pack_fails_when_its_zstd_stream_cannot_be_finished() {
+        let tmp = tempfile::tempdir().unwrap();
+        let snap_root = tmp.path().join("snap_root");
+        std::fs::create_dir(&snap_root).unwrap();
+        let (head_tag, head_dir) = build_chain_fixture(&snap_root);
+
+        let out = Path::new("/dev/full");
+        let res = pack(
+            &head_tag,
+            None,
+            None,
+            &head_dir,
+            out,
+            ROOTFS_SIDECAR_ZSTD_LEVEL,
+        );
+        assert!(res.is_err(), "chain pack into a full disk reported success");
+    }
+
     #[test]
     fn pack_emits_v2_for_chained_snapshot() {
         let tmp = tempfile::tempdir().unwrap();

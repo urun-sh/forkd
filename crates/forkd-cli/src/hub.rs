@@ -2486,6 +2486,25 @@ mod tests {
         assert!(!manifest.files.is_empty());
     }
 
+    /// The disk fills at the pack's last write. zstd holds a small pack's
+    /// whole compressed body until the stream is finished, and
+    /// `/dev/full` fails every write with ENOSPC, so only finishing the
+    /// stream can see the error. The pack must fail, not report a
+    /// truncated file as written.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pack_fails_when_its_zstd_stream_cannot_be_finished() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("t");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("vmstate"), b"vmstate").unwrap();
+        std::fs::write(dir.join("memory.bin"), vec![7u8; 4096]).unwrap();
+
+        let out = Path::new("/dev/full");
+        let res = pack_v1_body("t", None, None, &dir, out, None, None, None, &[]);
+        assert!(res.is_err(), "pack into a full disk reported success");
+    }
+
     #[test]
     fn pack_emits_v2_for_chained_snapshot() {
         let tmp = tempfile::tempdir().unwrap();

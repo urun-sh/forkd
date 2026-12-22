@@ -203,9 +203,10 @@ Phase 1d implementation:
   `Registry::mark_branched(id, snap_dir/memory.bin)` to update the
   chain head.
 - On every `diff: true` request, the daemon picks the cp source as
-  the chain head if set AND the file still exists. Otherwise (first
-  BRANCH on a sandbox, or chain broken by user deletion) it falls
-  back to `source_tag/memory.bin` with a logged warning.
+  the chain head if set AND the file still exists. On the first
+  BRANCH of a sandbox it is `source_tag/memory.bin`. If the chain
+  head is set but its file is gone, the BRANCH takes a Full snapshot
+  instead, with a logged warning.
 
 Trade-offs:
 
@@ -213,12 +214,11 @@ Trade-offs:
   in `<snapshot_root>/<tag>/memory.bin`; we just point at it.
 - **No background tasks.** No shadow-update thread, no JoinHandle
   bookkeeping. The chain head is just metadata.
-- **Chain breaks cleanly on deletion.** If the user `DELETE`s a
+- **Chain breaks safely on deletion.** If the user `DELETE`s a
   BRANCH snapshot whose `memory.bin` is the current chain head,
-  the next diff BRANCH degrades to "fall back to source tag"
-  with a warning. This is semantically lossy (loses pages dirtied
-  before deletion) but doesn't crash; the operator can choose to
-  switch to Full mode for that BRANCH if they need correctness.
+  the next diff BRANCH goes Full. Merging the diff onto the source
+  tag would lose every page written before the deleted BRANCH,
+  and a guest restored from that image is dead on resume.
 
 Lifted in v0.3.1. The previously-shipped `has_branched: bool` flag
 stays in `SandboxInfo` as a diagnostic but the daemon no longer

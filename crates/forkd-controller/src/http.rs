@@ -2003,24 +2003,19 @@ async fn branch_sandbox(
     let snap_dir_for_task = snap_dir.clone();
     let id_for_log = id.clone();
     let measure_diff = req.measure_diff;
-    let diff_mode = effective_diff;
-    let live_mode = effective_live;
-    // Phase 1d: pick the cp source for diff mode. Prefer the previous
-    // BRANCH output (chain), fall back to source tag (first BRANCH OR
-    // chain broken by user-side deletion).
-    let (source_memory_path, chain_broken) = match source_last_branch_memory {
-        Some(p) if p.exists() => (p, false),
-        Some(p) => {
-            tracing::warn!(
-                sandbox = %id,
-                stale_path = %p.display(),
-                "diff BRANCH: last_branch_memory_path missing on disk, falling back to source tag (chain broken — output may miss pages dirtied before deletion)"
-            );
-            (source_tag_memory_path.clone(), true)
-        }
-        None => (source_tag_memory_path.clone(), false),
+    // Phase 1d: the cp source for diff mode (see `diff_base`). With no base
+    // left on disk a diff would drop pages, so the branch goes Full.
+    let diff_src = if effective_diff {
+        diff_base(
+            source_last_branch_memory.as_deref(),
+            &source_tag_memory_path,
+        )
+    } else {
+        None
     };
-    let _ = chain_broken; // reserved for future telemetry; intentionally unused today
+    let diff_mode = diff_src.is_some();
+    let live_mode = effective_live;
+    let source_memory_path = diff_src.unwrap_or_else(|| source_tag_memory_path.clone());
     type DiffMetrics = Option<(u64, u64, u64)>; // (ms, physical_bytes, logical_bytes)
     let req_wait = req.wait;
     // Box the LiveBranchWorker on non-Linux so the tuple type stays sized
@@ -2605,6 +2600,33 @@ fn daemon_socket_wait_timeout_secs() -> u64 {
         .and_then(|v| v.parse().ok())
         .filter(|&v| v > 0)
         .unwrap_or(30)
+}
+
+/// The memory.bin a diff snapshot of a running VM is merged onto: the VM's
+/// memory as of the last time its dirty log was cleared. That is the
+/// previous BRANCH's output when there was one (both Full and Diff
+/// snapshots clear the log), else the tag the VM was spawned from.
+///
+/// `None` when the previous BRANCH's memory.bin is gone (its snapshot was
+/// deleted, as a pause whose upload failed does while the source keeps
+/// running). No file holds the pages written before that BRANCH, so a
+/// diff merged onto the source tag would lose them and the guest restored
+/// from it is dead on resume. The caller takes a Full snapshot instead.
+fn diff_base(
+    last_branch_memory: Option<&std::path::Path>,
+    source_tag_memory: &std::path::Path,
+) -> Option<PathBuf> {
+    match last_branch_memory {
+        Some(p) if p.exists() => Some(p.to_path_buf()),
+        Some(p) => {
+            tracing::warn!(
+                stale_path = %p.display(),
+                "diff BRANCH: last_branch_memory_path missing on disk (chain broken); taking a Full snapshot"
+            );
+            None
+        }
+        None => Some(source_tag_memory.to_path_buf()),
+    }
 }
 
 fn branch_suffix() -> u16 {
@@ -3457,25 +3479,22 @@ async fn suspend_workspace(
         Some(sb_id.clone()),
     );
     let snap_dir_for_task = snap_dir.clone();
-    let last_chain = ws.last_branch_memory_path.clone();
-    let diff_mode = req.diff;
+    let diff_src = if req.diff {
+        diff_base(ws.last_branch_memory_path.as_deref(), &source_memory_path)
+    } else {
+        None
+    };
+    let diff_mode = diff_src.is_some();
 
     let task = tokio::task::spawn_blocking(move || -> (VmNetnsGuard, anyhow::Result<(forkd_vmm::Snapshot, Option<u64>)>) {
         let mut pause_ms: Option<u64> = None;
         let res = (|| -> anyhow::Result<forkd_vmm::Snapshot> {
             std::fs::create_dir_all(&snap_dir_for_task)?;
             let pause_start = std::time::Instant::now();
-            let cp_handle: Option<std::thread::JoinHandle<std::io::Result<u64>>> = if diff_mode {
-                let src = last_chain
-                    .as_ref()
-                    .filter(|p| p.exists())
-                    .cloned()
-                    .unwrap_or_else(|| source_memory_path.clone());
+            let cp_handle: Option<std::thread::JoinHandle<std::io::Result<u64>>> = diff_src.map(|src| {
                 let dst = snap_dir_for_task.join("memory.bin");
-                Some(std::thread::spawn(move || std::fs::copy(&src, &dst)))
-            } else {
-                None
-            };
+                std::thread::spawn(move || std::fs::copy(&src, &dst))
+            });
             let paused = vm.pause_guard()?;
             // As in `branch_sandbox`: the state snapshot must own its rootfs,
             // not record the live child's backing, which dies with the child.
@@ -4670,6 +4689,38 @@ mod tests {
         let a = branch_suffix();
         let b = branch_suffix();
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn diff_base_is_the_source_tag_before_the_first_branch() {
+        let td = tempfile::TempDir::new().unwrap();
+        let tag_mem = td.path().join("tag-memory.bin");
+        std::fs::write(&tag_mem, b"tag").unwrap();
+        assert_eq!(diff_base(None, &tag_mem), Some(tag_mem));
+    }
+
+    #[test]
+    fn diff_base_is_the_previous_branch_when_it_is_on_disk() {
+        let td = tempfile::TempDir::new().unwrap();
+        let tag_mem = td.path().join("tag-memory.bin");
+        let last = td.path().join("ckpt-1-memory.bin");
+        std::fs::write(&tag_mem, b"tag").unwrap();
+        std::fs::write(&last, b"last").unwrap();
+        assert_eq!(diff_base(Some(&last), &tag_mem), Some(last));
+    }
+
+    /// The previous BRANCH cleared the dirty log, then its snapshot was
+    /// deleted (a pause whose upload failed drops its branch tag and the
+    /// source keeps running). Merging the next diff onto the source tag
+    /// would lose every page written before that BRANCH, and the guest
+    /// restored from it never answers. No base: the caller goes Full.
+    #[test]
+    fn diff_base_is_none_when_the_previous_branch_was_deleted() {
+        let td = tempfile::TempDir::new().unwrap();
+        let tag_mem = td.path().join("tag-memory.bin");
+        std::fs::write(&tag_mem, b"tag").unwrap();
+        let deleted = td.path().join("ckpt-1-memory.bin");
+        assert_eq!(diff_base(Some(&deleted), &tag_mem), None);
     }
 
     #[tokio::test]

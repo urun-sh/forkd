@@ -4712,6 +4712,23 @@ mod tests {
         assert!(parse_volume(":/guest").is_err());
     }
 
+    // --- `forkd snapshot --vcpus` -----------------------------------------
+
+    #[test]
+    fn snapshot_vcpus_accepts_only_what_firecracker_boots() {
+        let parse = |vcpus: &str| {
+            Cli::try_parse_from([
+                "forkd", "snapshot", "--tag", "t", "--kernel", "k", "--rootfs", "r", "--vcpus",
+                vcpus,
+            ])
+        };
+        assert!(parse("1").is_ok());
+        assert!(parse("8").is_ok());
+        assert!(parse("32").is_ok());
+        assert!(parse("0").is_err());
+        assert!(parse("33").is_err());
+    }
+
     // --- v0.5 Phase 2b: shell_split for `forkd snapshot-diff --exec` ----
 
     #[test]

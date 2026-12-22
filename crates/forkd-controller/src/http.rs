@@ -2354,11 +2354,8 @@ async fn branch_sandbox(
 
     let mut snap = match snap_or_err {
         Ok(s) => s,
-        Err(e) => {
-            // Best-effort cleanup of partial files.
-            let _ = std::fs::remove_dir_all(&snap_dir);
-            return server_error(&format!("branch: {e:#}"));
-        }
+        // The task removed the partial files (`settle_branch`).
+        Err(e) => return server_error(&format!("branch: {e:#}")),
     };
 
     // v0.5 chain edge — record parent_tag + sha256 of the parent's
@@ -2581,18 +2578,33 @@ fn unix_now() -> u64 {
 }
 
 /// Record a finished BRANCH on its source sandbox. Runs in the BRANCH's
-/// detached task, so it also runs when the client hung up.
+/// detached task, so it also runs when the client hung up and the handler
+/// is gone.
 ///
 /// Phase 1d: this BRANCH's memory.bin is the chain head for the next diff
 /// BRANCH. Both Full and Diff modes clear the dirty bitmap, so EITHER
 /// mode's output is the correct base for the next diff regardless of
 /// which mode produced it.
+///
+/// A failed BRANCH's files are removed first. Its memory.bin is still
+/// recorded as the head, now a path with nothing on it, so the next diff
+/// BRANCH goes Full (`diff_base`): the failure may have come after the
+/// snapshot cleared the dirty log (base copy, `apply_diff`), and the head
+/// before it then lacks those pages. A partial memory.bin left on disk was
+/// the head the next diff merged onto.
 fn settle_branch(
     registry: &Registry,
     id: &str,
     snap_dir: &std::path::Path,
-    _ok: bool,
+    ok: bool,
 ) -> Option<u32> {
+    if !ok {
+        if let Err(e) = std::fs::remove_dir_all(snap_dir) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(sandbox = %id, dir = %snap_dir.display(), error = %e, "branch failed; removing its files failed");
+            }
+        }
+    }
     match registry.mark_branched(id, snap_dir.join("memory.bin")) {
         Ok(count) => count,
         Err(e) => {

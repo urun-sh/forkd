@@ -2307,7 +2307,7 @@ async fn branch_sandbox(
     // the slot back, so the tag stays reserved until the VM is back.
     let finish_state = s.clone();
     let finish_id = id.clone();
-    let new_chain_head = snap_dir.join("memory.bin");
+    let finish_snap_dir = snap_dir.clone();
     let finish = tokio::spawn(async move {
         let slot = _slot;
         let (vm_guard, snap_or_err, pause_ms, diff_metrics, live_worker) = match blocking.await {
@@ -2317,28 +2317,20 @@ async fn branch_sandbox(
             // index. No further cleanup needed.
             Err(e) => return Err(format!("blocking task panicked: {e}")),
         };
+        let new_branch_count = settle_branch(
+            &finish_state.registry,
+            &finish_id,
+            &finish_snap_dir,
+            snap_or_err.is_ok(),
+        );
         // Re-insert the source sandbox into live_vms. If a DELETE happened during
         // the branching window, the entry is gone from the registry; dropping the
         // guard kills firecracker and releases the netns index (review #282 r3).
-        let mut new_branch_count: Option<u32> = None;
         if finish_state.registry.get_sandbox(&finish_id).is_some() {
             finish_state
                 .live_vms
                 .lock()
                 .insert(finish_id.clone(), vm_guard.into_vm());
-            // Phase 1d: record this BRANCH's memory.bin as the chain head
-            // for the next diff BRANCH. Both Full and Diff modes clear the
-            // dirty bitmap, so EITHER mode's output is the correct base for
-            // the next diff regardless of which mode produced it.
-            match finish_state
-                .registry
-                .mark_branched(&finish_id, new_chain_head)
-            {
-                Ok(count) => new_branch_count = count,
-                Err(e) => {
-                    tracing::warn!(sandbox = %finish_id, error = %e, "failed to persist last_branch_memory_path");
-                }
-            }
         } else {
             // DELETE happened during BRANCH: guard's Drop kills firecracker
             // and releases the netns index (review #282 r3).
@@ -2586,6 +2578,28 @@ fn unix_now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Record a finished BRANCH on its source sandbox. Runs in the BRANCH's
+/// detached task, so it also runs when the client hung up.
+///
+/// Phase 1d: this BRANCH's memory.bin is the chain head for the next diff
+/// BRANCH. Both Full and Diff modes clear the dirty bitmap, so EITHER
+/// mode's output is the correct base for the next diff regardless of
+/// which mode produced it.
+fn settle_branch(
+    registry: &Registry,
+    id: &str,
+    snap_dir: &std::path::Path,
+    _ok: bool,
+) -> Option<u32> {
+    match registry.mark_branched(id, snap_dir.join("memory.bin")) {
+        Ok(count) => count,
+        Err(e) => {
+            tracing::warn!(sandbox = %id, error = %e, "failed to persist last_branch_memory_path");
+            None
+        }
+    }
 }
 
 /// #301: per-child firecracker socket-wait timeout for daemon-spawned
@@ -3942,6 +3956,56 @@ mod tests {
         };
         state.registry.insert_sandbox(info).unwrap();
         id
+    }
+
+    /// The client hung up, then the BRANCH failed after its snapshot (base
+    /// copy, `apply_diff`, or a Full snapshot after the memory.bin was
+    /// preallocated). No handler is left to clean up, so the detached task
+    /// must: a partial memory.bin left as the chain head is what the next
+    /// diff BRANCH merges onto, and the restored guest is broken.
+    #[test]
+    fn failed_branch_leaves_no_partial_memory_as_the_chain_head() {
+        let state = test_state();
+        let id = register_fake_sandbox(&state, "py-base");
+        let tag_mem = state.snapshot_root.join("py-base").join("memory.bin");
+        let snap_dir = state.snapshot_root.join("ckpt-1");
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        std::fs::write(snap_dir.join("memory.bin"), b"partial").unwrap();
+
+        settle_branch(&state.registry, &id, &snap_dir, false);
+
+        assert!(!snap_dir.exists(), "failed branch's files left behind");
+        let head = state
+            .registry
+            .get_sandbox(&id)
+            .unwrap()
+            .last_branch_memory_path;
+        assert_eq!(diff_base(head.as_deref(), &tag_mem), None);
+    }
+
+    #[test]
+    fn successful_branch_is_the_next_chain_head() {
+        let state = test_state();
+        let id = register_fake_sandbox(&state, "py-base");
+        let tag_mem = state.snapshot_root.join("py-base").join("memory.bin");
+        let snap_dir = state.snapshot_root.join("ckpt-1");
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        std::fs::write(snap_dir.join("memory.bin"), b"whole").unwrap();
+
+        assert_eq!(
+            settle_branch(&state.registry, &id, &snap_dir, true),
+            Some(1)
+        );
+
+        let head = state
+            .registry
+            .get_sandbox(&id)
+            .unwrap()
+            .last_branch_memory_path;
+        assert_eq!(
+            diff_base(head.as_deref(), &tag_mem),
+            Some(snap_dir.join("memory.bin"))
+        );
     }
 
     #[tokio::test]

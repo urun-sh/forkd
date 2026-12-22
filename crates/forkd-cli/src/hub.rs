@@ -499,7 +499,6 @@ fn pack_v1_body(
     zstd_writer
         .multithread(pack_threads())
         .context("zstd worker threads")?;
-    let zstd_writer = zstd_writer.auto_finish();
     let mut tar = tar::Builder::new(zstd_writer);
 
     // manifest.toml first so unpackers can read it without scanning the
@@ -526,9 +525,18 @@ fn pack_v1_body(
             .with_context(|| format!("append {} to tar", entry.path))?;
     }
 
-    tar.finish().context("tar finish")?;
-    // zstd encoder finishes on drop via auto_finish.
+    finish_pack_stream(tar)?;
     Ok(manifest)
+}
+
+/// End a pack's tar archive and its zstd stream. Finishing the stream
+/// writes its last blocks, and for a small pack all of it, so its error is
+/// returned: `auto_finish` dropped it, and a full disk at the last write
+/// left a truncated pack reported as written.
+fn finish_pack_stream(tar: tar::Builder<zstd::Encoder<'_, File>>) -> Result<()> {
+    let zstd_writer = tar.into_inner().context("tar finish")?;
+    zstd_writer.finish().context("finish zstd stream")?;
+    Ok(())
 }
 
 /// zstd worker threads for a pack body.
@@ -821,9 +829,7 @@ pub fn pack_chain(
 
     let out_file =
         File::create(out_path).with_context(|| format!("create {}", out_path.display()))?;
-    let zstd_writer = zstd::Encoder::new(out_file, 0)
-        .context("init zstd encoder")?
-        .auto_finish();
+    let zstd_writer = zstd::Encoder::new(out_file, 0).context("init zstd encoder")?;
     let mut tar = tar::Builder::new(zstd_writer);
 
     let manifest_bytes = manifest_toml.as_bytes();
@@ -845,7 +851,7 @@ pub fn pack_chain(
         }
     }
 
-    tar.finish().context("tar finish")?;
+    finish_pack_stream(tar)?;
     Ok(manifest)
 }
 

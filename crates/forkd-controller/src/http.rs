@@ -2177,7 +2177,7 @@ async fn branch_sandbox(
                 }
 
                 let snap = if diff_mode {
-                    // Diff path: take a Diff snapshot into a temp file,
+                    // Diff path: take a Diff snapshot into snap_dir/memory.diff,
                     // resume the source, then merge the diff onto the
                     // pre-copied snap_dir/memory.bin.
                     let diff_path = fresh_branch_diff_path(&snap_dir_for_task)
@@ -2627,13 +2627,22 @@ fn diff_base(
 }
 
 /// The file a diff BRANCH (or workspace suspend) has Firecracker write its
-/// Diff snapshot to, before merging it onto `snap_dir/memory.bin`.
-fn fresh_branch_diff_path(_snap_dir: &std::path::Path) -> std::io::Result<PathBuf> {
-    Ok(std::env::temp_dir().join(format!(
-        "forkd-branch-diff-{}-{}.bin",
-        std::process::id(),
-        unix_now()
-    )))
+/// Diff snapshot to, before merging it onto `snap_dir/memory.bin`: inside
+/// `snap_dir`, which the branch slot holds for this tag alone, with any
+/// file a failed earlier attempt left there removed.
+///
+/// Firecracker opens an existing file without truncating it and writes a
+/// Diff's dirty pages into it, and `apply_diff` merges every data extent.
+/// The old `$TMPDIR/forkd-branch-diff-{pid}-{unix seconds}.bin` was shared
+/// by sandboxes branching in the same second, so one sandbox's pages were
+/// merged into another's memory.bin.
+fn fresh_branch_diff_path(snap_dir: &std::path::Path) -> std::io::Result<PathBuf> {
+    let path = snap_dir.join("memory.diff");
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(path),
+        Err(e) => Err(e),
+    }
 }
 
 fn branch_suffix() -> u16 {

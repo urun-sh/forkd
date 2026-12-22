@@ -6,6 +6,16 @@ Versioning](https://semver.org/spec/v2.0.0.html) once it reaches
 
 ## Unreleased
 
+### A diff BRANCH with a deleted chain head goes Full
+
+A diff BRANCH merges the dirty pages onto the previous BRANCH's `memory.bin`.
+When that snapshot had been deleted, the daemon merged onto the source tag's
+`memory.bin` instead. That image lost every page written before the deleted
+BRANCH, and a guest restored from it never came up. This is what a pause does
+when its upload fails: it drops its branch tag, the sandbox keeps running, and
+the next pause packs a torn image. Such a BRANCH (and a diff workspace suspend,
+which deletes its previous state first) now takes a Full snapshot.
+
 ### `forkd pack --rootfs-zstd-level`
 
 The rootfs sidecar was always zstd -19, which suits a template packed once and

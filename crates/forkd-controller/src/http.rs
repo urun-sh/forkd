@@ -2003,16 +2003,16 @@ async fn branch_sandbox(
     let snap_dir_for_task = snap_dir.clone();
     let id_for_log = id.clone();
     let measure_diff = req.measure_diff;
-    let diff_mode = effective_diff;
-    let live_mode = effective_live;
-    // Phase 1d: pick the cp source for diff mode (see `diff_base`).
-    let source_memory_path = match diff_base(
-        source_last_branch_memory.as_deref(),
-        &source_tag_memory_path,
-    ) {
-        Some(p) => p,
-        None => source_tag_memory_path.clone(),
+    // Phase 1d: the cp source for diff mode (see `diff_base`). With no base
+    // left on disk a diff would drop pages, so the branch goes Full.
+    let diff_src = if effective_diff {
+        diff_base(source_last_branch_memory.as_deref(), &source_tag_memory_path)
+    } else {
+        None
     };
+    let diff_mode = diff_src.is_some();
+    let live_mode = effective_live;
+    let source_memory_path = diff_src.unwrap_or_else(|| source_tag_memory_path.clone());
     type DiffMetrics = Option<(u64, u64, u64)>; // (ms, physical_bytes, logical_bytes)
     let req_wait = req.wait;
     // Box the LiveBranchWorker on non-Linux so the tuple type stays sized
@@ -2603,6 +2603,12 @@ fn daemon_socket_wait_timeout_secs() -> u64 {
 /// memory as of the last time its dirty log was cleared. That is the
 /// previous BRANCH's output when there was one (both Full and Diff
 /// snapshots clear the log), else the tag the VM was spawned from.
+///
+/// `None` when the previous BRANCH's memory.bin is gone (its snapshot was
+/// deleted, as a pause whose upload failed does while the source keeps
+/// running). No file holds the pages written before that BRANCH, so a
+/// diff merged onto the source tag would lose them and the guest restored
+/// from it is dead on resume. The caller takes a Full snapshot instead.
 fn diff_base(
     last_branch_memory: Option<&std::path::Path>,
     source_tag_memory: &std::path::Path,
@@ -2612,9 +2618,9 @@ fn diff_base(
         Some(p) => {
             tracing::warn!(
                 stale_path = %p.display(),
-                "diff BRANCH: last_branch_memory_path missing on disk, falling back to source tag (chain broken — output may miss pages dirtied before deletion)"
+                "diff BRANCH: last_branch_memory_path missing on disk (chain broken); taking a Full snapshot"
             );
-            Some(source_tag_memory.to_path_buf())
+            None
         }
         None => Some(source_tag_memory.to_path_buf()),
     }

@@ -2006,7 +2006,10 @@ async fn branch_sandbox(
     // Phase 1d: the cp source for diff mode (see `diff_base`). With no base
     // left on disk a diff would drop pages, so the branch goes Full.
     let diff_src = if effective_diff {
-        diff_base(source_last_branch_memory.as_deref(), &source_tag_memory_path)
+        diff_base(
+            source_last_branch_memory.as_deref(),
+            &source_tag_memory_path,
+        )
     } else {
         None
     };

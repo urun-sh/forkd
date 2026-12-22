@@ -2964,9 +2964,10 @@ fn run_cmd(
         true,
         Some(tap),
         10,
-        None,
-        false,
-        Vec::new(),
+        None,       // mem_size_mib
+        None,       // vcpus
+        false,      // keep_workdir
+        Vec::new(), // volume_specs
     )?;
 
     // 3. Fork 1 child + exec the command via the guest agent.

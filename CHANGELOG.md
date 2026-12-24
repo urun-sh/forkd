@@ -6,6 +6,15 @@ Versioning](https://semver.org/spec/v2.0.0.html) once it reaches
 
 ## Unreleased
 
+### A restore no longer waits for the guest clock sync
+
+The clock sync runs on a background thread per child. A sandbox whose image
+has no `forkd-agent.py` woke 500 ms late, waiting out the refused-connection
+grace. A child can now be handed out before its clock is set. A prewarmed
+spawn still waits, because prewarm pauses the VM. `ForkResult` drops
+`clock_sync_ms` and `clock_sync_outcomes`, and `ClockSyncOutcome` is gone:
+each sync logs its own result.
+
 ### `forkd snapshot --vcpus`
 
 The parent VM always had 2 vCPUs. `--vcpus <1-32>` sets the count; the

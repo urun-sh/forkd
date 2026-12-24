@@ -774,10 +774,11 @@ pub struct ForkOpts {
     /// KVM_CLOCK_REALTIME is unavailable and the restored kvm-clock
     /// stays at the snapshot's creation time.
     ///
-    /// Default false: snapshots without forkd-agent (custom images)
-    /// would add up to 10 seconds per restore waiting for an agent
-    /// that never starts. Callers that know their images contain
-    /// forkd-agent (e.g. the daemon's spawn paths) set this to true.
+    /// The sync runs on one background thread per child: the restore
+    /// returns without waiting for it, unless `prewarm_scratch_dir` is set.
+    ///
+    /// Default false: the threads die with the calling process, so only a
+    /// long-lived caller (the daemon's spawn paths) sets this to true.
     pub sync_guest_clocks: bool,
 }
 
@@ -824,34 +825,6 @@ pub struct ForkResult {
     /// Wall-clock spent in the optional post-restore prewarm pass.
     /// Zero when `prewarm_scratch_dir` was None.
     pub prewarm_ms: u128,
-    /// Wall-clock spent in the best-effort guest clock sync pass
-    /// (Phase 2.5). Zero when no children needed syncing or when
-    /// the sync timed out immediately. Non-fatal: a stale clock
-    /// does not prevent the sandbox from being usable.
-    pub clock_sync_ms: u128,
-    /// Per-child guest clock sync outcomes (empty when clock sync
-    /// was not requested via `ForkOpts::sync_guest_clocks`).
-    /// Callers can inspect this to decide whether to fail-closed
-    /// or degrade when some children have unsynchronized clocks.
-    /// The count of `Synced` entries should match the number of
-    /// children; any `Failed` entry indicates a stale clock that
-    /// may break TLS certificate validation or token expiry.
-    pub clock_sync_outcomes: Vec<ClockSyncOutcome>,
-}
-
-/// Per-child outcome of the best-effort guest clock sync pass.
-/// Exposed via `ForkResult::clock_sync_outcomes` so callers can
-/// fail-closed or degrade when some children have unsynchronized
-/// clocks. A stale guest clock breaks TLS certificate validation
-/// and token expiry checks.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ClockSyncOutcome {
-    /// The guest clock was successfully set to host wall time.
-    Synced { child_index: usize },
-    /// The guest agent did not respond within the timeout, or the
-    /// `date -s` exec failed. The sandbox is usable but has a stale
-    /// clock. `error` describes what went wrong.
-    Failed { child_index: usize, error: String },
 }
 
 /// A successfully restored child, paired with its 1-based within-batch
@@ -1226,9 +1199,8 @@ const CLOCK_SYNC_EXEC_TIMEOUT: Duration = Duration::from_secs(5);
 /// - **Requires `date` binary**: if the image lacks `date` (coreutils
 ///   or busybox), the exec fails. This is extremely unlikely for any
 ///   Linux image but is handled gracefully.
-/// - **Adds latency to restore**: ~1-5 seconds per batch (agent polling
-///   + exec), running in parallel across children. Measured at
-///     ~1-2 seconds for typical Debian/Ubuntu-based images.
+/// - **Trails the restore**: the sync runs in the background, so a child can
+///   be handed out before its clock is set.
 ///
 /// Map a `Vec<Option<T>>` of per-slot children (failed slots are `None`)
 /// into a slice of `(original_1_based_slot, &T)` for the live children,
@@ -1236,7 +1208,7 @@ const CLOCK_SYNC_EXEC_TIMEOUT: Duration = Duration::from_secs(5);
 /// *original* batch (1-based) — **before** failures were filtered out.
 ///
 /// This is the single source of truth for the index-preserving mapping
-/// that `restore_many_with` passes into `sync_guest_clocks`. Hardcoding
+/// that `restore_many_with` passes into `spawn_guest_clock_sync`. Hardcoding
 /// what would otherwise be an inline `enumerate().filter_map(...)` makes
 /// the invariant unit-testable without KVM: a hole (a `None` slot)
 /// earlier in the batch must not renumber a later survivor's index
@@ -1251,32 +1223,37 @@ pub fn live_children_with_indices<T>(children: &[Option<T>]) -> Vec<(usize, &T)>
         .collect()
 }
 
-/// Sync each restored child's guest clock to host wall time.
+/// Start setting each restored child's guest clock to host wall time, one
+/// thread per child, and return without waiting for them.
+///
+/// A restore must not block on the guest agent: an image without one refuses
+/// the connection for the whole [`CLOCK_SYNC_AGENT_GRACE`]. Dropping a handle
+/// detaches its thread, and each thread logs its own outcome.
 ///
 /// # Indexing contract
 ///
-/// `children` is a slice of `(child_index, &Vm)` where `child_index` is
+/// `children` is a slice of `(child_index, netns)` where `child_index` is
 /// the **1-based within-batch slot** the child originally occupied in
 /// `restore_many_with` (matching `ForkChild.child_index` and
-/// `RestoreFailure.child_index`). `ClockSyncOutcome.child_index` echoes
-/// that original slot.
+/// `RestoreFailure.child_index`).
 ///
 /// Pass the live children flattened from `Vec<Option<Vm>>` only *after*
 /// pairing each with its original index; do **not** re-enumerate the
 /// flattened slice, otherwise a hole (failed spawn/socket-wait) shifts
-/// every later survivor's reported index and breaks resource correlation
+/// every later survivor's logged index and breaks resource correlation
 /// (review feedback on #302: `children::flatten()` renumbers outcomes).
-fn sync_guest_clocks(
+fn spawn_guest_clock_sync(
     addr: &str,
     children: &[(usize, Option<String>)],
-) -> (u128, Vec<ClockSyncOutcome>) {
-    let start = Instant::now();
-
+) -> Vec<thread::JoinHandle<()>> {
     let mut handles = Vec::with_capacity(children.len());
-    for child in children.iter() {
-        let netns = child.1.clone();
+    for (slot, netns) in children {
+        let slot = *slot;
+        let netns = netns.clone();
         let addr = addr.to_string();
-        handles.push(thread::spawn(move || -> Result<()> {
+        handles.push(thread::spawn(move || {
+            let start = Instant::now();
+
             // Readiness probe: poll the guest agent until it responds
             // or the timeout expires. The agent (forkd-agent.py) starts
             // as PID 1 and begins listening on port 8888 as soon as init
@@ -1338,79 +1315,37 @@ fn sync_guest_clocks(
                 }
             };
 
-            sync_one_child_clock(
+            let synced = sync_one_child_clock(
                 ping,
                 now,
                 set_clock,
                 CLOCK_SYNC_AGENT_TIMEOUT,
                 CLOCK_SYNC_AGENT_GRACE,
             )
-            .map_err(|e| e.context(format!("guest agent at {addr} did not come up")))
+            .map_err(|e| e.context(format!("guest agent at {addr} did not come up")));
+
+            // Best-effort: a failed sync leaves the sandbox usable.
+            match synced {
+                Ok(()) => tracing::info!(
+                    child = slot,
+                    elapsed_ms = start.elapsed().as_millis(),
+                    "synced guest clock after restore"
+                ),
+                Err(e) => tracing::warn!(
+                    child = slot,
+                    "guest clock sync failed: {e:#}; \
+                     sandbox will have a stale clock"
+                ),
+            }
         }));
     }
-
-    // Collect per-child outcomes. Each failure is logged as a
-    // warning — clock sync is best-effort and must not prevent the
-    // sandbox from being usable with a stale clock. The outcomes are
-    // returned to the caller so it can fail-closed or degrade.
-    let mut outcomes = Vec::with_capacity(handles.len());
-    let mut synced = 0usize;
-    let mut failed = 0usize;
-    for (i, h) in handles.into_iter().enumerate() {
-        // `children[i].0` is the ORIGINAL 1-based within-batch slot the
-        // child occupied before failures were filtered out. Use it for
-        // both the tracing spans and `ClockSyncOutcome.child_index` so a
-        // survivor is never re-numbered by flattening (review #302).
-        let slot = children[i].0;
-        match h.join() {
-            Ok(Ok(())) => {
-                synced += 1;
-                outcomes.push(ClockSyncOutcome::Synced { child_index: slot });
-            }
-            Ok(Err(e)) => {
-                failed += 1;
-                let error = format!("{e:#}");
-                tracing::warn!(
-                    child = slot,
-                    "guest clock sync failed: {error}; \
-                     sandbox will have a stale clock"
-                );
-                outcomes.push(ClockSyncOutcome::Failed {
-                    child_index: slot,
-                    error,
-                });
-            }
-            Err(_) => {
-                failed += 1;
-                tracing::warn!(
-                    child = slot,
-                    "guest clock sync thread panicked; \
-                     sandbox will have a stale clock"
-                );
-                outcomes.push(ClockSyncOutcome::Failed {
-                    child_index: slot,
-                    error: "clock sync thread panicked".to_string(),
-                });
-            }
-        }
-    }
-
-    if synced > 0 {
-        tracing::info!(
-            synced,
-            failed,
-            elapsed_ms = start.elapsed().as_millis(),
-            "synced guest clocks after restore"
-        );
-    }
-
-    (start.elapsed().as_millis(), outcomes)
+    handles
 }
 
 /// Synchronize one child's guest clock to host wall time.
 ///
 /// This is the core timestamp-placement logic, extracted from
-/// `sync_guest_clocks` so it can be unit-tested with injectable
+/// `spawn_guest_clock_sync` so it can be unit-tested with injectable
 /// readiness probe / timestamp source / clock-setter closures — no
 /// VM, guest agent, or KVM required.
 ///
@@ -2961,24 +2896,18 @@ impl Snapshot {
         // TLS certificate validation failures, incorrect timestamps,
         // and token expiry issues inside the guest.
         //
-        // We poll the guest agent (forkd-agent.py on port 8888) until
-        // it responds, then exec `date -s @<host_unix_ts>` to set the
-        // guest clock to the host's current wall time. This is
-        // best-effort and non-fatal: if the agent doesn't come up
-        // within the timeout, or `date` is unavailable, the sandbox
-        // remains usable with a stale clock.
+        // A background thread per child polls the guest agent
+        // (forkd-agent.py on port 8888) until it responds, then execs
+        // `date -s @<host_unix_ts>`. This is best-effort and non-fatal,
+        // and the restore does not wait for it: an image without the
+        // agent must not hold up a sandbox wake.
         //
         // This complements the `clocksource=kvm-clock` boot arg
         // (PR #289), which is x86-only and forward-only (requires
         // re-baking snapshots). This approach works on any
         // architecture, any Linux kernel, and any existing snapshot.
         // See issue #288 for the full options analysis.
-        let (clock_sync_ms, clock_sync_outcomes) = if opts.sync_guest_clocks {
-            // `children` is `Vec<Option<Vm>>` (slots that failed spawn/
-            // socket-wait are `None`). Clock sync only applies to the
-            // successfully-restored children; the `child_index` used in
-            // outcomes is the 1-based within-batch slot index so callers
-            // can map outcomes back to resource slots.
+        let clock_syncs = if opts.sync_guest_clocks {
             // Each sync thread needs only the child's netns, paired with its
             // ORIGINAL 1-based slot (review #302: flattening would renumber a
             // survivor past a failed hole).
@@ -2986,9 +2915,9 @@ impl Snapshot {
                 .into_iter()
                 .map(|(slot, vm)| (slot, vm.netns.clone()))
                 .collect();
-            sync_guest_clocks(GUEST_AGENT_ADDR, &live)
+            spawn_guest_clock_sync(GUEST_AGENT_ADDR, &live)
         } else {
-            (0, Vec::new())
+            Vec::new()
         };
 
         // Phase 3 (optional): prewarm each child by performing a
@@ -2998,6 +2927,12 @@ impl Snapshot {
         // Fire in parallel — siblings share storage, but the prewarms
         // are independent and parallelism wins on multi-VM batches.
         let prewarm_ms = if let Some(scratch) = opts.prewarm_scratch_dir {
+            // Prewarm pauses each VM, which would stall a `date -s` in flight
+            // and set the guest clock late: only this path waits for the sync.
+            for sync in clock_syncs {
+                // A panicked sync thread has already printed its message.
+                let _ = sync.join();
+            }
             std::fs::create_dir_all(&scratch).context("create prewarm scratch dir")?;
             let prewarm_start = Instant::now();
             let mut handles = Vec::with_capacity(n);
@@ -3065,8 +3000,6 @@ impl Snapshot {
             spawn_ms,
             restore_ms,
             prewarm_ms,
-            clock_sync_ms,
-            clock_sync_outcomes,
         })
     }
 }
@@ -4553,66 +4486,8 @@ mod tests {
         assert_eq!(parsed, ts);
     }
 
-    // Verify ForkResult includes the clock_sync_ms field. This is a
-    // compile-time check — if the struct ever loses the field, this
-    // test won't compile.
-    #[test]
-    fn fork_result_has_clock_sync_ms_field() {
-        let fr = ForkResult {
-            children: vec![],
-            failures: vec![],
-            spawn_ms: 0,
-            restore_ms: 0,
-            prewarm_ms: 0,
-            clock_sync_ms: 0,
-            clock_sync_outcomes: Vec::new(),
-        };
-        assert_eq!(fr.clock_sync_ms, 0);
-    }
-
-    // Verify ClockSyncOutcome enum discriminants and field access.
-    // This is a compile-time + runtime check that the enum is
-    // constructible and matchable as expected by callers.
-    #[test]
-    fn clock_sync_outcome_construction_and_matching() {
-        let synced = ClockSyncOutcome::Synced { child_index: 0 };
-        let failed = ClockSyncOutcome::Failed {
-            child_index: 1,
-            error: "agent timeout".to_string(),
-        };
-
-        assert!(matches!(
-            synced,
-            ClockSyncOutcome::Synced { child_index: 0 }
-        ));
-        assert!(matches!(
-            &failed,
-            ClockSyncOutcome::Failed { child_index: 1, .. }
-        ));
-
-        // Verify the error field is accessible.
-        if let ClockSyncOutcome::Failed { error, .. } = &failed {
-            assert_eq!(error, "agent timeout");
-        }
-
-        // Verify a Vec of outcomes can be filtered for failures
-        // (the pattern callers use to decide fail-closed).
-        let outcomes = [synced, failed];
-        let failures: Vec<String> = outcomes
-            .iter()
-            .filter_map(|o| match o {
-                ClockSyncOutcome::Failed { child_index, error } => {
-                    Some(format!("child {child_index}: {error}"))
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(failures.len(), 1);
-        assert!(failures[0].contains("agent timeout"));
-    }
-
     /// Regression (review #302): the index-preserving mapping that feeds
-    /// `sync_guest_clocks` must NOT renumber a survivor past a hole.
+    /// `spawn_guest_clock_sync` must NOT renumber a survivor past a hole.
     ///
     /// `restore_many_with` keeps per-slot results as `Vec<Option<Vm>>`
     /// (failed spawn/socket-wait slots are `None`). A naive
@@ -4620,7 +4495,7 @@ mod tests {
     /// `[None, Some(a), None, Some(b)]` the flattened slice is `[a, b]`
     /// and `enumerate()` would report them as slots 0/1 instead of the
     /// original 2/4 — breaking the resource correlation that
-    /// `ForkChild`/`RestoreFailure`/`ClockSyncOutcome` all promise via
+    /// `ForkChild`/`RestoreFailure` promise via
     /// their 1-based within-batch index. Use cheap `u32` payloads so this
     /// is a portable, KVM-free unit test.
     #[test]
@@ -4666,7 +4541,7 @@ mod tests {
         assert!(live_children_with_indices(&empty).is_empty());
     }
 
-    /// Integration test: sync_guest_clocks corrects a deliberately-wrong
+    /// Integration test: the clock sync corrects a deliberately-wrong
     /// guest clock. This isolates the scripting solution — even if the
     /// kernel's KVM_CLOCK_REALTIME already corrected the clock after
     /// restore, the test forces a wrong clock and verifies the sync
@@ -4674,7 +4549,7 @@ mod tests {
     /// agent exec), not the *environment* (kernel clock behavior).
     ///
     /// The mock clock underneath is fine: we deliberately set the guest
-    /// clock to 2001-09-09, then run sync_guest_clocks and verify the
+    /// clock to 2001-09-09, then run the clock sync and verify the
     /// guest clock is corrected to the host's wall time.
     #[test]
     #[ignore = "requires Linux + KVM + firecracker + rootfs image"]
@@ -4759,28 +4634,12 @@ mod tests {
             "guest clock should be ~{old_ts} after date -s, got {wrong_time}"
         );
 
-        // Step 3: Run sync_guest_clocks — this is what #300 adds after
-        // restore. The function captures host wall time and execs
-        // `sh -c "date -s @<host_ts>"` in each child VM. The single
-        // child is passed as slot 1 (1-based within-batch), so its
-        // outcome must report child_index = 1.
-        let (elapsed_ms, outcomes) = sync_guest_clocks(&addr, &[(1, vm.netns.clone())]);
-        assert!(
-            elapsed_ms < 30_000,
-            "sync_guest_clocks took {elapsed_ms}ms, expected < 30s"
-        );
-        // Verify per-child outcome: exactly one Synced for the single child.
-        assert_eq!(
-            outcomes.len(),
-            1,
-            "expected 1 clock sync outcome, got {}",
-            outcomes.len()
-        );
-        assert!(
-            matches!(&outcomes[0], ClockSyncOutcome::Synced { child_index: 1 }),
-            "expected Synced{{child_index: 1}}, got {:?}",
-            outcomes[0]
-        );
+        // Step 3: Run the clock sync — this is what #300 adds after
+        // restore. The thread captures host wall time and execs
+        // `sh -c "date -s @<host_ts>"` in the child VM.
+        for sync in spawn_guest_clock_sync(&addr, &[(1, vm.netns.clone())]) {
+            sync.join().expect("sync thread");
+        }
 
         // Step 4: Verify the guest clock is now correct (close to host
         // time). This is the key assertion — the sync function should
@@ -5222,12 +5081,41 @@ mod tests {
             .to_string();
 
         let start = Instant::now();
-        sync_guest_clocks(&addr, &[(1, None)]);
+        spawn_guest_clock_sync(&addr, &[(1, None)]);
         let waited = start.elapsed();
 
         assert!(
             waited < CLOCK_SYNC_AGENT_GRACE,
             "resume waited {waited:?} on an absent guest agent"
+        );
+    }
+
+    /// An image that ships the agent still gets its clock set, after the
+    /// restore has moved on.
+    #[test]
+    fn guest_clock_sync_sets_the_clock_when_an_agent_answers() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("local addr").to_string();
+
+        let syncs = spawn_guest_clock_sync(&addr, &[(1, None)]);
+
+        // The client half-closes after each request, so each read ends.
+        let mut requests = Vec::new();
+        for reply in [r#"{"pong":true}"#, r#"{"exit_code":0}"#] {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut request = String::new();
+            stream.read_to_string(&mut request).expect("read request");
+            stream.write_all(reply.as_bytes()).expect("write reply");
+            requests.push(request);
+        }
+        for sync in syncs {
+            sync.join().expect("sync thread");
+        }
+
+        assert!(
+            requests[1].contains("date -s @"),
+            "no clock set, got: {}",
+            requests[1]
         );
     }
 

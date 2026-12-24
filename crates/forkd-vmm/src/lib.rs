@@ -1266,19 +1266,17 @@ pub fn live_children_with_indices<T>(children: &[Option<T>]) -> Vec<(usize, &T)>
 /// flattened slice, otherwise a hole (failed spawn/socket-wait) shifts
 /// every later survivor's reported index and breaks resource correlation
 /// (review feedback on #302: `children::flatten()` renumbers outcomes).
-fn sync_guest_clocks(children: &[(usize, &Vm)]) -> (u128, Vec<ClockSyncOutcome>) {
+fn sync_guest_clocks(
+    addr: &str,
+    children: &[(usize, Option<String>)],
+) -> (u128, Vec<ClockSyncOutcome>) {
     let start = Instant::now();
 
     let mut handles = Vec::with_capacity(children.len());
     for child in children.iter() {
-        // `child.1` is the `&Vm`; borrow fields before moving netns into
-        // the spawn closure. (`child.0`'s original slot is reported via
-        // `children[i].0` in the collect loop below.)
-        let (_, vm) = *child;
-        let netns = vm.netns.clone();
+        let netns = child.1.clone();
+        let addr = addr.to_string();
         handles.push(thread::spawn(move || -> Result<()> {
-            let addr = GUEST_AGENT_ADDR.to_string();
-
             // Readiness probe: poll the guest agent until it responds
             // or the timeout expires. The agent (forkd-agent.py) starts
             // as PID 1 and begins listening on port 8888 as soon as init
@@ -2981,15 +2979,14 @@ impl Snapshot {
             // successfully-restored children; the `child_index` used in
             // outcomes is the 1-based within-batch slot index so callers
             // can map outcomes back to resource slots.
-            //
-            // `sync_guest_clocks` only reads `child.netns` (cloned into the
-            // sync thread) so it does not need to own the `Vm`. Pass the
-            // live children by reference, preserving each child's ORIGINAL
-            // 1-based slot (review #302: flattening would renumber a
-            // survivor past a failed hole). `Vm` is not `Clone` (it owns a
-            // Child process).
-            let live: Vec<(usize, &Vm)> = live_children_with_indices(&children);
-            sync_guest_clocks(&live)
+            // Each sync thread needs only the child's netns, paired with its
+            // ORIGINAL 1-based slot (review #302: flattening would renumber a
+            // survivor past a failed hole).
+            let live: Vec<(usize, Option<String>)> = live_children_with_indices(&children)
+                .into_iter()
+                .map(|(slot, vm)| (slot, vm.netns.clone()))
+                .collect();
+            sync_guest_clocks(GUEST_AGENT_ADDR, &live)
         } else {
             (0, Vec::new())
         };
@@ -4767,7 +4764,7 @@ mod tests {
         // `sh -c "date -s @<host_ts>"` in each child VM. The single
         // child is passed as slot 1 (1-based within-batch), so its
         // outcome must report child_index = 1.
-        let (elapsed_ms, outcomes) = sync_guest_clocks(&[(1, &vm)]);
+        let (elapsed_ms, outcomes) = sync_guest_clocks(&addr, &[(1, vm.netns.clone())]);
         assert!(
             elapsed_ms < 30_000,
             "sync_guest_clocks took {elapsed_ms}ms, expected < 30s"
@@ -5209,6 +5206,28 @@ mod tests {
         assert!(
             calls.load(Ordering::SeqCst) >= 2,
             "polling must continue past the cancelled streak into the refusals"
+        );
+    }
+
+    /// A wake must not wait on the guest agent: an image without one used to
+    /// add the whole refused-connection grace to every resume.
+    #[test]
+    fn guest_clock_sync_with_no_agent_does_not_hold_the_resume() {
+        // A port nothing listens on answers like an agent-less guest:
+        // ECONNREFUSED.
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind")
+            .local_addr()
+            .expect("local addr")
+            .to_string();
+
+        let start = Instant::now();
+        sync_guest_clocks(&addr, &[(1, None)]);
+        let waited = start.elapsed();
+
+        assert!(
+            waited < CLOCK_SYNC_AGENT_GRACE,
+            "resume waited {waited:?} on an absent guest agent"
         );
     }
 

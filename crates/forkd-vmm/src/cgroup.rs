@@ -138,6 +138,11 @@ pub fn place_child(
     Ok(child)
 }
 
+/// Where [`place_child`] puts the leaf `name`.
+pub fn child_path(name: &str) -> PathBuf {
+    Path::new(FORKD_PARENT).join(name)
+}
+
 /// Remove a child cgroup. Best-effort: returns Ok even if rmdir fails
 /// (the cgroup may still hold a zombie process; the kernel cleans up
 /// eventually). Logs the error via tracing for observability.

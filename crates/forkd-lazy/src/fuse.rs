@@ -48,7 +48,11 @@ struct Fs {
     jobs: mpsc::Sender<Job>,
 }
 
-pub fn mount(tag: Arc<LazyTag>, mnt: &Path) -> std::io::Result<fuser::BackgroundSession> {
+pub fn mount(
+    tag: Arc<LazyTag>,
+    mnt: &Path,
+    allow_other: bool,
+) -> std::io::Result<fuser::BackgroundSession> {
     let (tx, rx) = mpsc::channel::<Job>();
     let rx = Arc::new(Mutex::new(rx));
     for i in 0..WORKERS {
@@ -70,15 +74,15 @@ pub fn mount(tag: Arc<LazyTag>, mnt: &Path) -> std::io::Result<fuser::Background
         next_ino: FIRST_CLONE,
         jobs: tx,
     };
-    fuser::spawn_mount2(
-        fs,
-        mnt,
-        &[
-            MountOption::FSName("forkd-lazy".into()),
-            MountOption::RW,
-            MountOption::NoAtime,
-        ],
-    )
+    let mut options = vec![
+        MountOption::FSName("forkd-lazy".into()),
+        MountOption::RW,
+        MountOption::NoAtime,
+    ];
+    if allow_other {
+        options.push(MountOption::AllowOther);
+    }
+    fuser::spawn_mount2(fs, mnt, &options)
 }
 
 fn attr(ino: u64, kind: FileType, size: u64, perm: u16) -> FileAttr {

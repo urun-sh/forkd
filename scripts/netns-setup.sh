@@ -101,7 +101,12 @@ provision_one() {
 
     # Tap (faces the guest VM)
     if ! ip netns exec "$NS" ip link show "$TAP" >/dev/null 2>&1; then
-        ip netns exec "$NS" ip tuntap add "$TAP" mode tap user "$USER_OWNS"
+        # A jailed VM has its own uid per child: it opens the tap by group.
+        if [ -n "${TAP_GROUP:-}" ]; then
+            ip netns exec "$NS" ip tuntap add "$TAP" mode tap group "$TAP_GROUP"
+        else
+            ip netns exec "$NS" ip tuntap add "$TAP" mode tap user "$USER_OWNS"
+        fi
     fi
     ip netns exec "$NS" ip addr flush dev "$TAP" || true
     ip netns exec "$NS" ip addr add "$HOST_IP/24" dev "$TAP"
@@ -133,7 +138,7 @@ provision_one() {
     printf "  %s ready (tap=%s, veth=%s â %s, child=%s)\n" "$NS" "$TAP" "$VETH_C" "$VETH_H" "$CHILD_IP"
 }
 export -f provision_one
-export USER_OWNS HOST_IP BRIDGE BRIDGE_IP
+export USER_OWNS HOST_IP BRIDGE BRIDGE_IP TAP_GROUP
 
 seq 1 "$N" | xargs -P "$NETNS_SETUP_PARALLELISM" -I{} bash -c 'provision_one "$@"' _ {}
 

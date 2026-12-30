@@ -10,6 +10,11 @@
 
 pub mod cgroup;
 pub mod chain;
+#[cfg(target_os = "linux")]
+pub mod jail;
+#[cfg(not(target_os = "linux"))]
+#[path = "jail_unsupported.rs"]
+pub mod jail;
 pub mod memfd;
 pub mod paths;
 
@@ -17,7 +22,6 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -274,6 +278,8 @@ pub struct Vm {
     /// own, so a backing left inside one is a full rootfs copy that nothing
     /// would ever collect. `None` for VMs booted directly.
     backing: Option<PathBuf>,
+    /// The chroot and uid of a jailed VM (see [`jail`]).
+    jail: Option<jail::Jail>,
 }
 
 /// Accept one connection on an already-non-blocking `UnixListener`,
@@ -1577,9 +1583,10 @@ fn load_paused_rebind_rootfs_and_resume(
         // packs) still restores a writable drive: clone the path the vmstate
         // reopened rather than let every child share it.
         let src = tag_rootfs.unwrap_or(&restored);
-        if !lazy_child_disk(src, backing)? {
-            crate::chain::reflink_copy(src, backing)
-                .with_context(|| format!("child rootfs backing {}", backing.display()))?;
+        // A jailed child's backing is mounted into its jail before it
+        // starts, so it already exists by now.
+        if backing.symlink_metadata().is_err() {
+            clone_child_rootfs(src, backing)?;
         }
         repoint_rootfs(sock, backing).with_context(|| {
             format!(
@@ -1668,8 +1675,7 @@ fn api_request(
     body: &str,
     timeout_secs: u64,
 ) -> Result<String> {
-    let mut stream =
-        UnixStream::connect(sock).with_context(|| format!("connect {}", sock.display()))?;
+    let mut stream = jail::connect(sock).with_context(|| format!("connect {}", sock.display()))?;
     let timeout = Duration::from_secs(timeout_secs);
     stream.set_read_timeout(Some(timeout)).ok();
     stream.set_write_timeout(Some(timeout)).ok();
@@ -1802,35 +1808,49 @@ fn wait_for_sock(sock: &Path, timeout: Duration) -> Result<()> {
 /// `Open tap device failed` before it can create its API socket — which
 /// the parent reports as `socket .../child-N.sock never appeared`, for
 /// good. Mirrors the `WorkDirGuard` idiom in the test module.
-struct PendingFirecracker(Option<Child>);
+struct PendingFirecracker {
+    child: Option<Child>,
+    /// The jail it runs in and that jail's cgroup, for a jailed VM.
+    jail: Option<jail::Jail>,
+    cgroup: Option<PathBuf>,
+}
 
 impl PendingFirecracker {
     fn new(child: Child) -> Self {
-        Self(Some(child))
+        Self {
+            child: Some(child),
+            jail: None,
+            cgroup: None,
+        }
     }
 
     fn pid(&self) -> u32 {
-        self.0.as_ref().expect("child is owned until taken").id()
+        self.child
+            .as_ref()
+            .expect("child is owned until taken")
+            .id()
     }
 
     /// Hand the running child to the `Vm`; dropping the guard afterwards
-    /// no longer reaps it.
+    /// no longer reaps it. Take `jail` and `cgroup` first.
     fn take(mut self) -> Child {
-        self.0.take().expect("child is owned until taken")
+        self.child.take().expect("child is owned until taken")
     }
 }
 
 impl Drop for PendingFirecracker {
     fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
+        if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
+        if let Some(cg) = self.cgroup.take() {
+            cgroup::cleanup(&cg);
+        }
+        if let Some(jail) = self.jail.take() {
+            jail.remove();
+        }
     }
-}
-
-fn spawn_firecracker(sock: &Path, console: &Path) -> Result<Child> {
-    spawn_firecracker_in(None, sock, console)
 }
 
 /// Tell the OOM killer it can sacrifice this process under memory pressure.
@@ -1840,45 +1860,272 @@ fn nudge_oom_score(pid: u32, adj: i32) {
     let _ = std::fs::write(&path, adj.to_string());
 }
 
-/// Spawn firecracker, optionally inside a pre-existing network namespace.
-/// If `netns` is Some, the command is wrapped in `ip netns exec <netns> ...`
-/// (this requires the calling user to have CAP_SYS_ADMIN, usually via sudo).
-fn spawn_firecracker_in(netns: Option<&str>, sock: &Path, console: &Path) -> Result<Child> {
-    let f = std::fs::File::create(console).context("create console log file")?;
-    let f_err = f.try_clone()?;
+/// What it takes to start a Firecracker under its jailer.
+struct Jailed<'a> {
+    cfg: &'a jail::JailConfig,
+    jail: jail::Jail,
+    /// The files the VM will open.
+    mounts: Vec<jail::Mount>,
+}
 
-    let mut cmd = match netns {
-        Some(ns) => {
-            let mut c = Command::new("ip");
-            c.args(["netns", "exec", ns, "firecracker", "--api-sock"]);
-            c
-        }
+/// Spawn firecracker, optionally inside a pre-existing network namespace and
+/// optionally under its jailer (see [`jail`]).
+///
+/// Unjailed, a `netns` wraps the command in `ip netns exec <netns> ...`
+/// (this requires the calling user to have CAP_SYS_ADMIN, usually via sudo).
+fn spawn_firecracker_in(
+    netns: Option<&str>,
+    sock: &Path,
+    console: &Path,
+    jailed: Option<Jailed<'_>>,
+) -> Result<PendingFirecracker> {
+    let (mut cmd, jail) = match jailed {
+        Some(Jailed { cfg, jail, mounts }) => match jail.command(cfg, netns, sock, &mounts) {
+            Ok(cmd) => (cmd, Some(jail)),
+            Err(e) => {
+                jail.remove();
+                return Err(e.context("set up the jail"));
+            }
+        },
         None => {
-            let mut c = Command::new("firecracker");
-            c.arg("--api-sock");
-            c
+            let mut cmd = match netns {
+                Some(ns) => {
+                    let mut c = Command::new("ip");
+                    c.args(["netns", "exec", ns, "firecracker", "--api-sock"]);
+                    c
+                }
+                None => {
+                    let mut c = Command::new("firecracker");
+                    c.arg("--api-sock");
+                    c
+                }
+            };
+            cmd.arg(sock);
+            (cmd, None)
         }
     };
 
-    let child = cmd
-        .arg(sock)
-        .stdin(Stdio::null())
-        .stdout(f)
-        .stderr(f_err)
-        .spawn()
-        .with_context(|| {
-            if let Some(ns) = netns {
-                format!("failed to spawn firecracker in netns {ns}")
-            } else {
-                "failed to spawn firecracker".to_string()
+    let spawned = std::fs::File::create(console)
+        .context("create console log file")
+        .and_then(|f| {
+            let f_err = f.try_clone()?;
+            cmd.stdin(Stdio::null())
+                .stdout(f)
+                .stderr(f_err)
+                .spawn()
+                .with_context(|| match (netns, &jail) {
+                    (_, Some(jail)) => format!("failed to spawn the jailer for {}", jail.id()),
+                    (Some(ns), None) => format!("failed to spawn firecracker in netns {ns}"),
+                    (None, None) => "failed to spawn firecracker".to_string(),
+                })
+        });
+    let child = match spawned {
+        Ok(child) => child,
+        Err(e) => {
+            if let Some(jail) = jail {
+                jail.remove();
             }
-        })?;
+            return Err(e);
+        }
+    };
+    let mut pending = PendingFirecracker::new(child);
 
     // Make child VMs preferred OOM targets so the host stays responsive
     // when memory runs out. Sandboxes are designed to be ephemeral.
-    nudge_oom_score(child.id(), CHILD_OOM_SCORE_ADJ);
+    nudge_oom_score(pending.pid(), CHILD_OOM_SCORE_ADJ);
 
-    Ok(child)
+    if let Some(jail) = jail {
+        let id = jail.id();
+        pending.jail = Some(jail);
+        let quota = cgroup::ChildQuota {
+            cpu_max: None,
+            pids_max: Some(jail::JAIL_PIDS_MAX),
+        };
+        pending.cgroup = Some(
+            cgroup::place_child(&id, pending.pid(), u64::MAX, quota)
+                .context("put the jailed VM in its cgroup")?,
+        );
+    }
+    Ok(pending)
+}
+
+/// Give a child its own copy of the rootfs `src` at `backing`.
+fn clone_child_rootfs(src: &Path, backing: &Path) -> Result<()> {
+    if !lazy_child_disk(src, backing)? {
+        crate::chain::reflink_copy(src, backing)
+            .with_context(|| format!("child rootfs backing {}", backing.display()))?;
+    }
+    Ok(())
+}
+
+/// `path` as Firecracker is told it: a jailed one has no working directory of
+/// ours to resolve a relative path against.
+fn api_path(jail: Option<&jail::Jail>, path: &Path) -> Result<PathBuf> {
+    match jail {
+        Some(_) => {
+            std::path::absolute(path).with_context(|| format!("make {} absolute", path.display()))
+        }
+        None => Ok(path.to_path_buf()),
+    }
+}
+
+/// Mounts that show `source` at `at`, under both the literal path and the
+/// resolved one: a vmstate records whichever its parent was booted with.
+fn mounts_for(source: &Path, at: &Path) -> Result<Vec<jail::Mount>> {
+    let at = std::path::absolute(at)?;
+    let resolved = at.canonicalize().ok().filter(|r| *r != at);
+    Ok([Some(at), resolved]
+        .into_iter()
+        .flatten()
+        .map(|at| jail::Mount {
+            source: source.to_path_buf(),
+            at,
+        })
+        .collect())
+}
+
+/// A jail for one restored child, its own rootfs clone at `backing` already
+/// made, and the files it has to see.
+fn jail_child<'a>(
+    cfg: &'a jail::JailConfig,
+    snapshot: &Snapshot,
+    backing: &Path,
+) -> Result<Jailed<'a>> {
+    let tag_rootfs = snapshot.rootfs.as_deref().context(
+        "a jailed restore needs snapshot.json to record the rootfs; rebake this template",
+    )?;
+    let mut jail = jail::Jail::claim(cfg)?;
+    let mounts = (|| {
+        clone_child_rootfs(tag_rootfs, backing)?;
+        jail.lend(backing)?;
+        let mut mounts = mounts_for(&snapshot.vmstate, &snapshot.vmstate)?;
+        mounts.extend(mounts_for(&snapshot.memory, &snapshot.memory)?);
+        // The vmstate reopens the tag's rootfs, then forkd moves the drive to
+        // `backing`. Both names are this child's clone: the base is not there.
+        mounts.extend(mounts_for(backing, tag_rootfs)?);
+        mounts.push(jail::Mount::same(std::path::absolute(backing)?));
+        for volume in &snapshot.volumes {
+            mounts.extend(mounts_for(&volume.host_path, &volume.host_path)?);
+        }
+        anyhow::Ok(mounts)
+    })();
+    match mounts {
+        Ok(mounts) => Ok(Jailed { cfg, jail, mounts }),
+        Err(e) => {
+            jail.remove();
+            Err(e)
+        }
+    }
+}
+
+/// `PUT /snapshot/create`. A jailed VM writes inside its chroot, and each file
+/// is then moved to the host path it was asked for.
+fn create_snapshot(
+    sock: &Path,
+    jail: Option<&jail::Jail>,
+    vmstate: &Path,
+    memory: &Path,
+    kind: &str,
+) -> Result<()> {
+    let vmstate = api_path(jail, vmstate)?;
+    // A vmstate-only snapshot writes no memory file.
+    let memory = match kind {
+        "VmstateOnly" => None,
+        _ => Some(api_path(jail, memory)?),
+    };
+    let outputs = [Some(&vmstate), memory.as_ref()];
+    if let Some(jail) = jail {
+        for path in outputs.into_iter().flatten() {
+            jail.prepare_output(path)?;
+        }
+    }
+    let body = serde_json::json!({
+        "snapshot_path": &vmstate,
+        "mem_file_path": memory
+            .as_deref()
+            .unwrap_or_else(|| Path::new(VMSTATE_ONLY_MEM_PLACEHOLDER)),
+        "snapshot_type": kind,
+    });
+    api_call_with_timeout(
+        sock,
+        "PUT",
+        "/snapshot/create",
+        &body.to_string(),
+        SNAPSHOT_TIMEOUT_SECS,
+    )?;
+    if let Some(jail) = jail {
+        for path in outputs.into_iter().flatten() {
+            jail.publish(path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Pause, write a throwaway Full snapshot to `scratch_dir`, resume, delete
+/// it. See [`Vm::prewarm`].
+fn prewarm_snapshot(
+    sock: &Path,
+    pid: u32,
+    jail: Option<&jail::Jail>,
+    scratch_dir: &Path,
+) -> Result<()> {
+    // Per-VM filenames keyed on the API socket so concurrent prewarms of
+    // sibling children don't clobber each other when they share a scratch
+    // directory (e.g. /dev/shm).
+    let key = sock
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| format!("pid{pid}"));
+    let vmstate = api_path(
+        jail,
+        &scratch_dir.join(format!(".prewarm-vmstate-{key}.bin")),
+    )?;
+    let memory = api_path(
+        jail,
+        &scratch_dir.join(format!(".prewarm-memory-{key}.bin")),
+    )?;
+    // Best-effort cleanup of stale prewarm files from a previous run.
+    let _ = std::fs::remove_file(&vmstate);
+    let _ = std::fs::remove_file(&memory);
+    if let Some(jail) = jail {
+        jail.prepare_output(&vmstate)?;
+        jail.prepare_output(&memory)?;
+    }
+
+    api_call(sock, "PATCH", "/vm", r#"{"state":"Paused"}"#).context("prewarm: pause")?;
+    // Snapshot iterates the entire guest RAM, forcing fault-in of all pages
+    // and EPT population.
+    let body = serde_json::json!({
+        "snapshot_path": &vmstate,
+        "mem_file_path": &memory,
+        "snapshot_type": "Full",
+    });
+    let snap_result = api_call_with_timeout(
+        sock,
+        "PUT",
+        "/snapshot/create",
+        &body.to_string(),
+        SNAPSHOT_TIMEOUT_SECS,
+    );
+    // Always try to resume, even if the snapshot failed, so the VM doesn't
+    // end up stuck in Paused state visible to API callers.
+    let resume_result = api_call(sock, "PATCH", "/vm", r#"{"state":"Resumed"}"#);
+    snap_result.context("prewarm: snapshot/create")?;
+    resume_result.context("prewarm: resume")?;
+
+    // Cleanup. Failure here isn't fatal — the throwaway files are harmless if
+    // left behind.
+    match jail {
+        Some(jail) => {
+            let _ = jail.discard(&vmstate);
+            let _ = jail.discard(&memory);
+        }
+        None => {
+            let _ = std::fs::remove_file(&vmstate);
+            let _ = std::fs::remove_file(&memory);
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1916,15 +2163,21 @@ impl Vm {
         // Probe the daemon: a dead process's stale socket file must not
         // be mistaken for a live VM.
         api_request(&sock, "GET", "/vm/config", "", DEFAULT_API_TIMEOUT_SECS)?;
+        let jail = jail::Jail::from_socket(&sock);
+        let cgroup = jail
+            .as_ref()
+            .map(|j| cgroup::child_path(&j.id()))
+            .filter(|p| p.exists());
         Ok(Self {
             proc: None,
             pid,
             sock,
             console,
             netns,
-            cgroup: None,
+            cgroup,
             memfd: None,
             backing,
+            jail,
         })
     }
 
@@ -1935,12 +2188,51 @@ impl Vm {
     /// poll the console.
     pub fn boot(cfg: &BootConfig) -> Result<Self> {
         std::fs::create_dir_all(&cfg.work_dir).context("create work_dir")?;
+        let jail_cfg = jail::JailConfig::from_env()?;
+        let mut cfg = cfg.clone();
+        if jail_cfg.is_some() {
+            // The vmstate records these, and a restore mounts them by name.
+            let resolve = |p: &mut PathBuf| -> Result<()> {
+                *p = p
+                    .canonicalize()
+                    .with_context(|| format!("canonicalize {}", p.display()))?;
+                Ok(())
+            };
+            resolve(&mut cfg.work_dir)?;
+            resolve(&mut cfg.kernel)?;
+            resolve(&mut cfg.rootfs)?;
+            for volume in &mut cfg.volumes {
+                resolve(&mut volume.host_path)?;
+            }
+        }
         let sock = cfg.work_dir.join("fc.sock");
         let console = cfg.work_dir.join("fc.console");
         let _ = std::fs::remove_file(&sock);
         let _ = std::fs::remove_file(&console);
 
-        let proc = PendingFirecracker::new(spawn_firecracker(&sock, &console)?);
+        let jailed = match &jail_cfg {
+            Some(jail_cfg) => {
+                let mut jail = jail::Jail::claim(jail_cfg)?;
+                if !cfg.rootfs_read_only {
+                    if let Err(e) = jail.lend(&cfg.rootfs) {
+                        jail.remove();
+                        return Err(e);
+                    }
+                }
+                let mut mounts = vec![
+                    jail::Mount::same(&cfg.kernel),
+                    jail::Mount::same(&cfg.rootfs),
+                ];
+                mounts.extend(cfg.volumes.iter().map(|v| jail::Mount::same(&v.host_path)));
+                Some(Jailed {
+                    cfg: jail_cfg,
+                    jail,
+                    mounts,
+                })
+            }
+            None => None,
+        };
+        let mut proc = spawn_firecracker_in(None, &sock, &console, jailed)?;
         let pid = proc.pid();
 
         wait_for_sock(&sock, Duration::from_secs(10))?;
@@ -2037,12 +2329,13 @@ impl Vm {
         )?;
 
         Ok(Vm {
+            jail: proc.jail.take(),
+            cgroup: proc.cgroup.take(),
             proc: Some(proc.take()),
             pid,
             sock,
             console,
             netns: None,
-            cgroup: None,
             memfd: None,
             backing: None,
         })
@@ -2104,7 +2397,7 @@ impl Vm {
             .and_then(|n| n.split_once('.'))
             .map(|(_, rest)| rest.to_string())
             .unwrap_or_else(|| "rootfs.ext4".to_string());
-        let path = dir.join(name);
+        let path = api_path(self.jail.as_ref(), &dir.join(name))?;
         copy(&home, &path)
             .with_context(|| format!("clone child rootfs into {}", path.display()))?;
         // Built before the PATCH so that a failed PATCH still points the drive
@@ -2115,6 +2408,9 @@ impl Vm {
             path,
             finished: false,
         };
+        if let Some(jail) = &self.jail {
+            jail.expose(&detour.path)?;
+        }
         repoint_rootfs(&self.sock, &detour.path).context("point rootfs at the snapshot's copy")?;
         Ok(Some(detour))
     }
@@ -2170,7 +2466,12 @@ impl RootfsDetour<'_> {
                 self.home.display(),
                 self.path.display()
             ))
-        })
+        })?;
+        // The VM has closed the snapshot's copy.
+        match &self.vm.jail {
+            Some(jail) => jail.retract(&self.path),
+            None => Ok(()),
+        }
     }
 }
 
@@ -2254,18 +2555,7 @@ impl Vm {
         if let Some(p) = vmstate.parent() {
             std::fs::create_dir_all(p).context("create snapshot dir")?;
         }
-        let body = serde_json::json!({
-            "snapshot_path": vmstate,
-            "mem_file_path": memory,
-            "snapshot_type": "Full",
-        });
-        api_call_with_timeout(
-            &self.sock,
-            "PUT",
-            "/snapshot/create",
-            &body.to_string(),
-            SNAPSHOT_TIMEOUT_SECS,
-        )?;
+        create_snapshot(&self.sock, self.jail.as_ref(), &vmstate, &memory, "Full")?;
         Ok(Snapshot {
             vmstate,
             memory,
@@ -2301,17 +2591,12 @@ impl Vm {
         if let Some(p) = vmstate.parent() {
             std::fs::create_dir_all(p).context("create diff snapshot dir")?;
         }
-        let body = serde_json::json!({
-            "snapshot_path": vmstate,
-            "mem_file_path": memory_diff,
-            "snapshot_type": "Diff",
-        });
-        api_call_with_timeout(
+        create_snapshot(
             &self.sock,
-            "PUT",
-            "/snapshot/create",
-            &body.to_string(),
-            SNAPSHOT_TIMEOUT_SECS,
+            self.jail.as_ref(),
+            &vmstate,
+            &memory_diff,
+            "Diff",
         )?;
         // Logical size = the full-snapshot size; physical size on disk is
         // smaller (sparse holes). Capture both so callers can report
@@ -2369,17 +2654,12 @@ impl Vm {
         // but the patched FC checks `snapshot_type == VmstateOnly` and
         // never opens the file. We deliberately route the placeholder
         // through `/dev/null/` — see `VMSTATE_ONLY_MEM_PLACEHOLDER`.
-        let body = serde_json::json!({
-            "snapshot_path": vmstate,
-            "mem_file_path": VMSTATE_ONLY_MEM_PLACEHOLDER,
-            "snapshot_type": "VmstateOnly",
-        });
-        api_call_with_timeout(
+        create_snapshot(
             &self.sock,
-            "PUT",
-            "/snapshot/create",
-            &body.to_string(),
-            SNAPSHOT_TIMEOUT_SECS,
+            self.jail.as_ref(),
+            &vmstate,
+            &memory,
+            "VmstateOnly",
         )?;
         Ok(Snapshot {
             vmstate,
@@ -2415,50 +2695,9 @@ impl Vm {
     /// Returns the wall-clock milliseconds spent in the prewarm cycle.
     pub fn prewarm(&self, scratch_dir: &Path) -> Result<u128> {
         std::fs::create_dir_all(scratch_dir).context("create prewarm scratch dir")?;
-        // Per-VM filenames keyed on the API socket so concurrent prewarms
-        // of sibling children don't clobber each other when they share a
-        // scratch directory (e.g. /dev/shm).
-        let key = self
-            .sock
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| format!("pid{}", self.pid));
-        let vmstate = scratch_dir.join(format!(".prewarm-vmstate-{key}.bin"));
-        let memory = scratch_dir.join(format!(".prewarm-memory-{key}.bin"));
-        // Best-effort cleanup of stale prewarm files from a previous run.
-        let _ = std::fs::remove_file(&vmstate);
-        let _ = std::fs::remove_file(&memory);
-
         let start = Instant::now();
-        self.pause().context("prewarm: pause")?;
-        // Snapshot iterates the entire guest RAM, forcing fault-in of all
-        // pages and EPT population. The write goes to scratch_dir (tmpfs
-        // preferred) so we don't pay disk-write cost on top.
-        let body = serde_json::json!({
-            "snapshot_path": &vmstate,
-            "mem_file_path": &memory,
-            "snapshot_type": "Full",
-        });
-        let snap_result = api_call_with_timeout(
-            &self.sock,
-            "PUT",
-            "/snapshot/create",
-            &body.to_string(),
-            SNAPSHOT_TIMEOUT_SECS,
-        );
-        // Always try to resume, even if the snapshot failed, so the VM
-        // doesn't end up stuck in Paused state visible to API callers.
-        let resume_result = self.resume();
-        snap_result.context("prewarm: snapshot/create")?;
-        resume_result.context("prewarm: resume")?;
-        let elapsed_ms = start.elapsed().as_millis();
-
-        // Cleanup. Failure here isn't fatal — the throwaway files are
-        // harmless if left behind, and the caller's measurement is done.
-        let _ = std::fs::remove_file(&vmstate);
-        let _ = std::fs::remove_file(&memory);
-
-        Ok(elapsed_ms)
+        prewarm_snapshot(&self.sock, self.pid, self.jail.as_ref(), scratch_dir)?;
+        Ok(start.elapsed().as_millis())
     }
 
     /// Send CtrlAltDel to the guest. Best-effort; ignored if VM unresponsive.
@@ -2481,8 +2720,21 @@ impl Vm {
             }
             None => kill_raw(self.pid),
         }
+        if self.jail.is_some() {
+            self.release_jail();
+        }
         let _ = std::fs::remove_file(&self.sock);
         Ok(())
+    }
+
+    /// Drop the cgroup and chroot of a VM that is dead.
+    fn release_jail(&mut self) {
+        if let Some(cg) = self.cgroup.take() {
+            cgroup::cleanup(&cg);
+        }
+        if let Some(jail) = self.jail.take() {
+            jail.remove();
+        }
     }
 }
 
@@ -2498,9 +2750,7 @@ impl Drop for Vm {
             None => kill_raw(self.pid),
         }
         let _ = std::fs::remove_file(&self.sock);
-        if let Some(cg) = &self.cgroup {
-            cgroup::cleanup(cg);
-        }
+        self.release_jail();
         // Reclaim this child's writable rootfs copy. Work dirs outlive their
         // VMs, so leaving it to the dir would leak a full rootfs per spawn.
         if let Some(backing) = self.backing.take() {
@@ -2568,6 +2818,13 @@ impl Snapshot {
                  implemented — see docs/design/userfaultfd.md for status"
             ),
         }
+        let jail_cfg = jail::JailConfig::from_env()?;
+        if jail_cfg.is_some() && matches!(opts.memory_backend, MemoryBackend::MemfdShared { .. }) {
+            bail!(
+                "live fork (MemoryBackend::MemfdShared) does not run under the jailer: \
+                 the guest memory is a /proc path the jail does not have"
+            );
+        }
         let n = opts.n;
         // Reject n>1 with per_child_netns=false: all children would
         // share the same guest IP (10.42.0.2) and MAC, so the guest
@@ -2594,9 +2851,32 @@ impl Snapshot {
             let _ = std::fs::remove_file(&p);
         }
 
+        // A jailed VM opens only absolute paths.
+        let mut snapshot = self.clone();
+        let work_dir = match &jail_cfg {
+            Some(_) => {
+                snapshot.vmstate = std::path::absolute(&self.vmstate)?;
+                snapshot.memory = std::path::absolute(&self.memory)?;
+                std::path::absolute(work_dir)?
+            }
+            None => work_dir.to_path_buf(),
+        };
+        // Every child is assigned its own backing path up front, and owns it
+        // from here: Drop removes it, so a failed or killed child reclaims the
+        // copy instead of leaving a full rootfs in a work dir nothing sweeps.
+        // Unjailed, the copy is made in the child's restore thread below, once
+        // the loaded vmstate has said whether the drive is writable and which
+        // file it reopened; a tag with no recorded rootfs clones that file.
+        // Jailed, it is made before the VM starts, to be mounted into it.
+        let tag_rootfs = self.rootfs.clone();
+        let backing_stem = tag_rootfs
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("rootfs.ext4"));
+
         // Phase 1: spawn N firecracker processes, wait for sockets.
         let spawn_start = Instant::now();
         let mut children: Vec<Option<Vm>> = Vec::with_capacity(n);
+        let mut backings: Vec<Option<PathBuf>> = vec![None; n];
         let mut failures: Vec<RestoreFailure> = Vec::new();
         for i in 1..=n {
             // Per-child files use the within-batch index (1..=n) so work_dir
@@ -2609,6 +2889,7 @@ impl Snapshot {
                 .unwrap_or(opts.netns_offset + i);
             let sock = work_dir.join(format!("child-{i}.sock"));
             let console = work_dir.join(format!("child-{i}.console"));
+            let backing = child_rootfs_backing(&work_dir, i, &backing_stem);
             // If per-child netns mode, look for forkd-child-<global_idx>
             // (provisioned by scripts/netns-setup.sh ahead of time).
             let netns = if opts.per_child_netns {
@@ -2616,23 +2897,30 @@ impl Snapshot {
             } else {
                 None
             };
-            match spawn_firecracker_in(netns.as_deref(), &sock, &console) {
-                Ok(proc) => {
-                    let pid = proc.id();
+            let spawned = jail_cfg
+                .as_ref()
+                .map(|cfg| jail_child(cfg, &snapshot, &backing))
+                .transpose()
+                .and_then(|jailed| spawn_firecracker_in(netns.as_deref(), &sock, &console, jailed));
+            match spawned {
+                Ok(mut proc) => {
+                    let pid = proc.pid();
+                    backings[i - 1] = Some(backing.clone());
                     children.push(Some(Vm {
-                        proc: Some(proc),
+                        jail: proc.jail.take(),
+                        cgroup: proc.cgroup.take(),
+                        proc: Some(proc.take()),
                         pid,
                         sock,
                         console,
                         netns,
-                        cgroup: None,
                         memfd: None,
-                        // Set by the backing pass below, once the child
-                        // exists to own it.
-                        backing: None,
+                        backing: Some(backing),
                     }));
                 }
                 Err(e) => {
+                    // Only a jailed child has made its backing by now.
+                    let _ = std::fs::remove_file(&backing);
                     // Record the failure but keep spawning the rest so a
                     // single bad spawn doesn't mask other failures. The
                     // successful siblings are returned (partial success).
@@ -2725,12 +3013,18 @@ impl Snapshot {
                 };
                 // Cgroup leaf name tracks the global netns index so per-child
                 // resource limits don't collide with siblings created by other
-                // batches on the same host.
-                let name = match opts.netns_indices.get(i - 1) {
-                    Some(&idx) => format!("child-{idx}"),
-                    None => format!("child-{}", opts.netns_offset + i + 1),
+                // batches on the same host. A jailed child already has a leaf,
+                // named after its jail.
+                let name = match (&child.jail, opts.netns_indices.get(i)) {
+                    (Some(jail), _) => jail.id(),
+                    (None, Some(&idx)) => format!("child-{idx}"),
+                    (None, None) => format!("child-{}", opts.netns_offset + i + 1),
                 };
-                match cgroup::place_child(&name, child.pid, bytes, opts.quota.clone()) {
+                let mut quota = opts.quota.clone();
+                if child.jail.is_some() {
+                    quota.pids_max.get_or_insert(jail::JAIL_PIDS_MAX);
+                }
+                match cgroup::place_child(&name, child.pid, bytes, quota) {
                     Ok(path) => {
                         tracing::debug!(name=%name, pid=child.pid, mib, "cgroup placed");
                         child.cgroup = Some(path);
@@ -2777,24 +3071,6 @@ impl Snapshot {
             }
         }
 
-        // Every child is assigned its own backing path up front, and owns it
-        // from here: Drop removes it, so a failed or killed child reclaims the
-        // copy instead of leaving a full rootfs in a work dir nothing sweeps.
-        // The copy itself is made in the child's restore thread below, once
-        // the loaded vmstate has said whether the drive is writable and which
-        // file it reopened. A tag with no recorded rootfs clones that file.
-        let tag_rootfs = self.rootfs.clone();
-        let backing_stem = tag_rootfs
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("rootfs.ext4"));
-        let mut backings: Vec<Option<PathBuf>> = vec![None; children.len()];
-        for (i, slot) in children.iter_mut().enumerate() {
-            let Some(c) = slot else { continue };
-            let backing = child_rootfs_backing(work_dir, i + 1, &backing_stem);
-            c.backing = Some(backing.clone());
-            backings[i] = Some(backing);
-        }
-
         // Phase 2: parallel restore via threads. Each thread issues one
         // /snapshot/load PUT to its child's API socket. Body varies per
         // child only under MemfdShared (each child has its own memfd
@@ -2818,7 +3094,7 @@ impl Snapshot {
             let resume_on_load = backing.is_none();
             let body = match &c.memfd {
                 Some(region) => serde_json::json!({
-                    "snapshot_path": &self.vmstate,
+                    "snapshot_path": &snapshot.vmstate,
                     "mem_backend": {
                         "backend_path": region.backend_path(),
                         "backend_type": "File",
@@ -2829,9 +3105,9 @@ impl Snapshot {
                 })
                 .to_string(),
                 None => serde_json::json!({
-                    "snapshot_path": &self.vmstate,
+                    "snapshot_path": &snapshot.vmstate,
                     "mem_backend": {
-                        "backend_path": &self.memory,
+                        "backend_path": &snapshot.memory,
                         "backend_type": "File",
                     },
                     "enable_diff_snapshots": opts.enable_diff_snapshots,
@@ -2858,9 +3134,10 @@ impl Snapshot {
         for (i, pid, h) in handles {
             match h.join() {
                 Ok(Ok(true)) => {}
-                // A read-only rootfs is shared as is; there is no backing to own.
+                // A read-only rootfs is shared as is; there is no backing to
+                // own. A jailed child's clone is what it has mounted.
                 Ok(Ok(false)) => {
-                    if let Some(c) = children[i].as_mut() {
+                    if let Some(c) = children[i].as_mut().filter(|c| c.jail.is_none()) {
                         c.backing = None;
                     }
                 }
@@ -2939,42 +3216,12 @@ impl Snapshot {
             for c in children.iter().flatten() {
                 let sock = c.sock.clone();
                 let pid = c.pid;
+                let jail = c.jail.clone();
                 let scratch = scratch.clone();
-                handles.push(thread::spawn(move || -> Result<()> {
-                    // Re-construct a minimal Vm-shaped reference for the
-                    // prewarm call. We can't move the real Vm into the
-                    // thread (it owns the Child) so we issue the API
-                    // calls inline rather than going through Vm::prewarm.
-                    let key = sock
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_else(|| format!("pid{pid}"));
-                    let vmstate = scratch.join(format!(".prewarm-vmstate-{key}.bin"));
-                    let memory = scratch.join(format!(".prewarm-memory-{key}.bin"));
-                    let _ = std::fs::remove_file(&vmstate);
-                    let _ = std::fs::remove_file(&memory);
-
-                    api_call(&sock, "PATCH", "/vm", r#"{"state":"Paused"}"#)
-                        .context("prewarm: pause")?;
-                    let body = serde_json::json!({
-                        "snapshot_path": &vmstate,
-                        "mem_file_path": &memory,
-                        "snapshot_type": "Full",
-                    });
-                    let snap_result = api_call_with_timeout(
-                        &sock,
-                        "PUT",
-                        "/snapshot/create",
-                        &body.to_string(),
-                        SNAPSHOT_TIMEOUT_SECS,
-                    );
-                    let resume_result = api_call(&sock, "PATCH", "/vm", r#"{"state":"Resumed"}"#);
-                    snap_result.context("prewarm: snapshot/create")?;
-                    resume_result.context("prewarm: resume")?;
-
-                    let _ = std::fs::remove_file(&vmstate);
-                    let _ = std::fs::remove_file(&memory);
-                    Ok(())
+                // We can't move the real Vm into the thread (it owns the
+                // Child), so this takes what a prewarm needs from it.
+                handles.push(thread::spawn(move || {
+                    prewarm_snapshot(&sock, pid, jail.as_ref(), &scratch)
                 }));
             }
             for h in handles {

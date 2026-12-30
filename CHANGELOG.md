@@ -6,6 +6,14 @@ Versioning](https://semver.org/spec/v2.0.0.html) once it reaches
 
 ## Unreleased
 
+### Firecracker can run under its jailer
+
+Set `FORKD_JAIL_UID_BASE` and every VM starts through `jailer`: chroot,
+own uid, own cgroup. Off by default. `scripts/netns-setup.sh` and
+`scripts/host-tap.sh` take `TAP_GROUP` so a jailed VM can open its tap.
+See `docs/SECURITY.md`. A restore with `netns_indices` and a memory limit
+also no longer names a child's cgroup after the previous child's netns.
+
 ### A restore no longer waits for the guest clock sync
 
 The clock sync runs on a background thread per child. A sandbox whose image

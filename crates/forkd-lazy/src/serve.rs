@@ -1216,6 +1216,8 @@ pub struct LazyRoot {
     register_lock: Mutex<()>,
     /// Background fill reads of every tag, at most [`NODE_FILL_SLOTS`].
     fills: Arc<FillSlots>,
+    /// Let other uids open the FUSE views (jailed VMs).
+    allow_other: bool,
 }
 
 struct Served {
@@ -1242,7 +1244,15 @@ impl LazyRoot {
             tags: Mutex::new(HashMap::new()),
             register_lock: Mutex::new(()),
             fills: FillSlots::new(NODE_FILL_SLOTS),
+            allow_other: false,
         }
+    }
+
+    /// Make each FUSE view readable by other uids. The lazy root is then
+    /// closed to them, so they reach only what is mounted elsewhere for them.
+    pub fn allow_other(mut self, yes: bool) -> Self {
+        self.allow_other = yes;
+        self
     }
 
     pub fn lazy_root(&self) -> &Path {
@@ -1422,7 +1432,13 @@ impl LazyRoot {
         let lazy = LazyTag::open(tag, &dir, manifest, objects.clone(), self.fills.clone())?;
         let mnt = dir.join("mnt");
         std::fs::create_dir_all(&mnt)?;
-        let mount = crate::fuse::mount(lazy.clone(), &mnt).context("mount lazy FUSE view")?;
+        if self.allow_other {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&self.lazy_root, std::fs::Permissions::from_mode(0o700))
+                .with_context(|| format!("close {}", self.lazy_root.display()))?;
+        }
+        let mount = crate::fuse::mount(lazy.clone(), &mnt, self.allow_other)
+            .context("mount lazy FUSE view")?;
 
         if let Some(target) = &target {
             if let Some(parent) = target.parent() {

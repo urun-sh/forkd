@@ -35,6 +35,43 @@ forkd assumes:
 | Guest agent reachability | inside netns | each child's agent is reachable only from its own netns |
 | Audit log | `/var/log/forkd/audit.log`, JSON lines | tail with vector / fluentbit; rotate with logrotate |
 
+## Running Firecracker under the jailer
+
+By default the daemon starts `firecracker` directly, as its own user
+(root in the shipped units). Setting `FORKD_JAIL_UID_BASE` in the
+daemon's environment makes every VM start through Firecracker's
+`jailer` instead: in a chroot, in a private mount namespace, in its own
+cgroup (`pids.max` 512), under a uid no other running VM holds. A VM
+that cannot be jailed does not start.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FORKD_JAIL_UID_BASE` | unset (no jail) | First VM uid, and the gid all VMs share. Pick a range no host account uses |
+| `FORKD_JAIL_UID_COUNT` | `4096` | Uids available, so the most VMs at once |
+| `FORKD_JAIL_DIR` | `<data dir>/jail` | Chroots. Same filesystem as the snapshots and `TMPDIR` |
+| `FORKD_JAILER` | `jailer` on `PATH` | The jailer binary, from the same release as `firecracker` |
+
+What the host must provide:
+
+- `jailer` and `firecracker` of one release; the file the daemon finds
+  as `firecracker` must have that name.
+- Taps the VM group can open: `TAP_GROUP=<uid base>` for
+  `scripts/netns-setup.sh` and `scripts/host-tap.sh`. An existing tap
+  keeps its owner, so delete it first.
+- Kernels, vmstate and memory images readable by others (the daemon
+  writes them `0644`). A writable volume image must be writable by the
+  VM gid.
+- The same variables for any `forkd` CLI that boots or restores VMs
+  itself; without them it runs Firecracker unjailed.
+
+Limits in jail mode:
+
+- Live fork (`memfd` restore) is refused.
+- Restoring needs `rootfs` in the snapshot's `snapshot.json`.
+- VMs live under `/sys/fs/cgroup/forkd/`, outside the daemon's unit, so
+  stopping the unit does not stop them. The next daemon re-adopts them
+  and removes the chroots of the ones that died.
+
 ## Kubernetes deployment
 
 The shipped `packaging/k8s/forkd-controller.yaml` runs the daemon

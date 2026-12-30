@@ -178,6 +178,9 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<()> {
         tracing::info!(pruned, "reconciled stale sandbox entries on startup");
     }
 
+    // A half-configured jail must stop the daemon here, not fail every spawn.
+    let jail = forkd_vmm::jail::JailConfig::from_env().context("jail configuration")?;
+
     // Recover sandbox rows orphaned by a previous controller instance
     // (issues #298 + #301). After reconcile() prunes dead-PID entries,
     // remaining entries have alive PIDs. Identity-verified rows are
@@ -225,6 +228,10 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<()> {
             }
         }
     })?;
+    // Chroots of VMs that died with a previous daemon.
+    if let Some(jail) = &jail {
+        forkd_vmm::jail::sweep_stale(jail);
+    }
     if orphans.killed > 0 {
         tracing::info!(
             killed = orphans.killed,
@@ -327,7 +334,9 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<()> {
                     .parent()
                     .unwrap_or(&cfg.snapshot_root)
                     .join("lazy"),
-            );
+            )
+            // A jailed VM reads a lazy template under its own uid.
+            .allow_other(jail.is_some());
             lazy.sweep();
             lazy
         },

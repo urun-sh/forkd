@@ -22,7 +22,12 @@ USER_OWNS="${USER_OWNS:-${SUDO_USER:-${USER:-$(id -un)}}}"
 command -v ip >/dev/null || { echo "ip(8) required" >&2; exit 1; }
 
 if ! ip link show "$TAP" >/dev/null 2>&1; then
-    ip tuntap add "$TAP" mode tap user "$USER_OWNS"
+    # A jailed VM has its own uid per child: it opens the tap by group.
+    if [ -n "${TAP_GROUP:-}" ]; then
+        ip tuntap add "$TAP" mode tap group "$TAP_GROUP"
+    else
+        ip tuntap add "$TAP" mode tap user "$USER_OWNS"
+    fi
 fi
 ip addr flush dev "$TAP" || true
 ip addr add "$TAP_IP/24" dev "$TAP" 2>/dev/null || true

@@ -1371,6 +1371,29 @@ impl LazyRoot {
         self.tags.lock().unwrap().get(tag).map(|s| s.tag.trace())
     }
 
+    /// The child disks still open on `tag`'s served view: a child runs on
+    /// each, and dies with the view.
+    pub fn child_disks(&self, tag: &str) -> Vec<String> {
+        self.served(tag)
+            .map(|t| t.clone_names())
+            .unwrap_or_default()
+    }
+
+    /// `tag` was deleted: unmount its view and remove its files, cache
+    /// included. `false` when it has none.
+    pub fn remove(&self, tag: &str) -> bool {
+        let _g = self.register_lock.lock().unwrap();
+        let old = self.tags.lock().unwrap().remove(tag);
+        drop(old);
+        let dir = self.lazy_root.join(tag);
+        if !dir.is_dir() {
+            return false;
+        }
+        detach(&dir.join("mnt"));
+        self.remove_tag_files(tag, &dir);
+        true
+    }
+
     fn served(&self, tag: &str) -> Option<Arc<LazyTag>> {
         self.tags.lock().unwrap().get(tag).map(|s| s.tag.clone())
     }
@@ -1985,6 +2008,41 @@ mod tests {
         assert_eq!(got, root[off as usize..]);
         let got = tag.read(Kind::Rootfs, 4 * CS - 9, 2 * CS).unwrap();
         assert_eq!(got, root[(4 * CS - 9) as usize..][..(2 * CS) as usize]);
+    }
+
+    // Item 7005: DELETE of a lazy tag takes its view and cache with it, and
+    // waits while a child still runs on a disk of the view.
+    #[test]
+    fn a_removed_tag_is_unmounted_once_no_child_runs_on_it() {
+        // A real mount: not every test host has FUSE (CI's runners do).
+        if !Path::new("/dev/fuse").exists() {
+            eprintln!("skipped: no /dev/fuse");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (tag, _o, _mem, _root) = fixture(dir.path());
+        let view = dir.path().join("lazy");
+        let mnt = view.join("mnt");
+        std::fs::create_dir_all(&mnt).unwrap();
+        let mount = crate::fuse::mount(tag.clone(), &mnt, false).unwrap();
+        let root = LazyRoot::new(dir.path().join("snapshots"), dir.path().to_path_buf());
+        root.tags.lock().unwrap().insert(
+            "lazy".into(),
+            Served {
+                tag: tag.clone(),
+                objects: Arc::new(HttpObjects::new(HashMap::new())),
+                _mount: mount,
+            },
+        );
+        tag.clone_create("child").unwrap();
+        assert_eq!(root.child_disks("lazy"), ["child"]);
+        tag.clone_remove("child").unwrap();
+        assert!(root.child_disks("lazy").is_empty());
+
+        assert!(root.remove("lazy"));
+        assert!(root.status("lazy").is_none());
+        assert!(!view.exists(), "the view and its cache are gone");
+        assert!(!root.remove("lazy"), "nothing left to remove");
     }
 
     #[test]

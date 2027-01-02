@@ -2364,7 +2364,6 @@ mod tests {
             .expect("spawn firecracker-named shell as direct child");
         // Taken out, or `wait` would close it and end the child by EOF.
         let _stdin = child.stdin.take();
-         let pid = child.id();
         let pid = child.id();
         // Own the Child entirely in a reaper thread: it blocks on wait() so
         // that when kill_orphans SIGKILLs the process, the killed child is

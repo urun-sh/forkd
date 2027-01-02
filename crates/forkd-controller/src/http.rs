@@ -618,6 +618,18 @@ async fn delete_snapshot(
         );
     }
 
+    // A child on a lazily served tag reads through its view: it dies with it.
+    #[cfg(target_os = "linux")]
+    {
+        let disks = s.lazy.child_disks(&tag);
+        if !disks.is_empty() {
+            return conflict(&format!(
+                "snapshot `{tag}` still serves {n} running child disk(s); delete the sandboxes first",
+                n = disks.len()
+            ));
+        }
+    }
+
     // v0.5 Phase 4: chain-aware safety. Refuse to delete a snapshot
     // that's the recorded parent_tag of one or more children unless
     // the caller opts into either `cascade` (delete the whole subtree)
@@ -667,16 +679,20 @@ fn delete_single_snapshot(s: &AppState, tag: &str) -> Result<bool, String> {
         .registry
         .remove_snapshot(tag)
         .map_err(|e| format!("registry remove: {e}"))?;
+    // Its lazy view and cache go with it (the view's files first: they are
+    // found through the snapshot dir).
+    #[cfg(target_os = "linux")]
+    let lazy = s.lazy.remove(tag);
+    #[cfg(not(target_os = "linux"))]
+    let lazy = false;
     let dir = s.snapshot_root.join(tag);
     if dir.exists() {
         std::fs::remove_dir_all(&dir).map_err(|e| format!("rm {}: {e}", dir.display()))?;
         Ok(true)
-    } else if removed.is_some() {
-        // Registered but the dir was gone already — treat as a clean
-        // delete so the registry no longer points at a phantom path.
-        Ok(true)
     } else {
-        Ok(false)
+        // Registered, or served lazily, with the dir gone already: a clean
+        // delete, so nothing keeps pointing at a phantom path.
+        Ok(lazy || removed.is_some())
     }
 }
 
@@ -4856,6 +4872,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    // Item 7005: a deleted lazy tag keeps no view or cache behind.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn delete_snapshot_drops_the_lazy_tag() {
+        let state = test_state();
+        write_base_snapshot(&state, "rst-x");
+        let view = state.lazy.lazy_root().join("rst-x");
+        std::fs::create_dir_all(view.join("cache")).unwrap();
+        std::fs::write(view.join("cache/memory.bin"), b"cached").unwrap();
+        std::fs::write(view.join("complete"), b"").unwrap();
+        let app = router(state.clone());
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/v1/snapshots/rst-x")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        assert!(!view.exists(), "the lazy view and cache are gone");
     }
 
     #[tokio::test]

@@ -2336,25 +2336,12 @@ mod tests {
         let r = Registry::load_or_init(&path).unwrap();
 
         // Create a disposable binary whose /proc/<pid>/comm is "firecracker".
-        // /proc/<pid>/comm is derived from the executable's basename
-        // (truncated to 15 chars), so a copy of `sleep` named `firecracker`
-        // reports comm == "firecracker" while running the real `sleep` binary.
+        // /proc/<pid>/comm is the executable's basename, so a copy of the
+        // shell named `firecracker` reports that. Not a copy of `sleep`:
+        // where coreutils is one multi-call binary (Ubuntu 26.04), a renamed
+        // copy does not know which tool it is and exits at once.
         let firecracker_bin = td.path().join("firecracker");
-        std::fs::copy(
-            std::env::var("FORKD_TEST_SLEEP_BIN")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|_| {
-                    // /bin/sleep and /usr/bin/sleep are the usual locations;
-                    // resolve via `which`-like lookup against common dirs.
-                    ["/bin/sleep", "/usr/bin/sleep"]
-                        .into_iter()
-                        .map(std::path::PathBuf::from)
-                        .find(|p| p.exists())
-                        .expect("sleep binary not found in /bin/sleep or /usr/bin/sleep")
-                }),
-            &firecracker_bin,
-        )
-        .expect("copy sleep → firecracker");
+        std::fs::copy("/bin/sh", &firecracker_bin).expect("copy sh → firecracker");
 
         // Spawn the firecracker-named process as a DIRECT child held by this
         // test, NOT a detached/orphaned process. A detached, shell-backgrounded
@@ -2368,13 +2355,16 @@ mod tests {
         // /proc/<pid>) rather than lingering as a zombie held by this test.
         // wait_for_death (inside kill_orphans) polls /proc/<pid> and therefore
         // observes the reaping.
-        let child = Command::new(&firecracker_bin)
-            .arg("30") // plenty long; we SIGKILL it well before it would exit
-            .stdin(Stdio::null())
+        let mut child = Command::new(&firecracker_bin)
+            .args(["-c", "read _"]) // blocks on the pipe held below
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .expect("spawn firecracker-named sleep as direct child");
+            .expect("spawn firecracker-named shell as direct child");
+        // Taken out, or `wait` would close it and end the child by EOF.
+        let _stdin = child.stdin.take();
+         let pid = child.id();
         let pid = child.id();
         // Own the Child entirely in a reaper thread: it blocks on wait() so
         // that when kill_orphans SIGKILLs the process, the killed child is

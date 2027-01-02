@@ -20,9 +20,10 @@
 //! path (reflinked rootfs, page-cache-shared memory) with no FUSE in the way.
 //! Children started before the switch keep their FUSE-backed files for life.
 
-use crate::{decode_chunk, LazyFile, LazyManifest, Prefetch, MANIFEST, VMSTATE};
+use crate::{decode_chunk, ChunkRef, LazyFile, LazyManifest, Prefetch, MANIFEST, VMSTATE};
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
@@ -242,10 +243,41 @@ const DEMAND_FETCHING: u8 = 3;
 /// (and the FUSE worker serving it) for minutes of fill-paced backoff.
 const DEMAND_DEADLINE: Duration = Duration::from_secs(3);
 
+/// The object holding chunk `c`: one of a save's `segments`, else the
+/// template file's own object.
+fn object_of<'a>(c: &ChunkRef, segments: &'a [String], template: &'a str) -> &'a str {
+    c.object.map_or(template, |i| &segments[i as usize])
+}
+
+/// [`decode_chunk`], plus the chunk's sha256 where the manifest names it.
+fn decode_verified(c: &ChunkRef, frame: &[u8], raw_len: usize) -> Result<Vec<u8>> {
+    let data = decode_chunk(frame, raw_len)?;
+    if let Some(want) = c.sha256 {
+        if Sha256::digest(&data)[..] != want.0 {
+            bail!("chunk at {} does not match its sha256", c.offset);
+        }
+    }
+    Ok(data)
+}
+
+/// The vmstate behind `manifest`: a template's own object, or its frame in
+/// a save's segment.
+pub(crate) fn fetch_vmstate(manifest: &LazyManifest, objects: &dyn Objects) -> Result<Vec<u8>> {
+    let Some(save) = &manifest.save else {
+        return objects.get(VMSTATE);
+    };
+    let c = save.vmstate;
+    let object = &save.objects[c.object.context("vmstate names no object")? as usize].name;
+    let frame = objects.get_range(object, c.offset, c.len)?;
+    decode_verified(&c, &frame, save.vmstate_size as usize)
+}
+
 /// One lazily filled file: a sparse cache file plus per-chunk state.
 pub struct Source {
     pub kind: Kind,
     file: LazyFile,
+    /// Object names a save's chunks index into; empty for a template.
+    segments: Vec<String>,
     chunk_size: u64,
     cache: File,
     cache_path: PathBuf,
@@ -264,7 +296,13 @@ pub enum Kind {
 }
 
 impl Source {
-    fn open(kind: Kind, file: LazyFile, chunk_size: u64, cache_path: PathBuf) -> Result<Self> {
+    fn open(
+        kind: Kind,
+        file: LazyFile,
+        segments: Vec<String>,
+        chunk_size: u64,
+        cache_path: PathBuf,
+    ) -> Result<Self> {
         let cache = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -285,6 +323,7 @@ impl Source {
         Ok(Self {
             kind,
             file,
+            segments,
             chunk_size,
             cache,
             cache_path,
@@ -395,8 +434,12 @@ impl Source {
         let (mut failures, mut throttles) = (0, 0);
         loop {
             let e = match objects
-                .get_range(&self.file.object, c.offset, c.len)
-                .and_then(|frame| decode_chunk(&frame, raw_len))
+                .get_range(
+                    object_of(&c, &self.segments, &self.file.object),
+                    c.offset,
+                    c.len,
+                )
+                .and_then(|frame| decode_verified(&c, &frame, raw_len))
             {
                 Ok(data) => {
                     self.cache
@@ -723,9 +766,16 @@ impl LazyTag {
         let clones = dir.join("clones");
         std::fs::create_dir_all(&cache)?;
         std::fs::create_dir_all(&clones)?;
+        let segments: Vec<String> = manifest
+            .save
+            .iter()
+            .flat_map(|s| &s.objects)
+            .map(|o| o.name.clone())
+            .collect();
         let memory = Source::open(
             Kind::Memory,
             manifest.memory.clone(),
+            segments.clone(),
             manifest.chunk_size,
             cache.join("memory.bin"),
         )?;
@@ -736,6 +786,7 @@ impl LazyTag {
                 Source::open(
                     Kind::Rootfs,
                     f,
+                    segments,
                     manifest.chunk_size,
                     cache.join("rootfs.ext4"),
                 )
@@ -1425,7 +1476,7 @@ impl LazyRoot {
             .transpose()?;
         std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
         std::fs::write(dir.join(MANIFEST), &raw)?;
-        let vmstate = objects.get(VMSTATE).context("fetch vmstate")?;
+        let vmstate = fetch_vmstate(&manifest, objects.as_ref()).context("fetch vmstate")?;
         std::fs::write(dir.join(VMSTATE), &vmstate)?;
         let meta_bytes = (raw.len() + vmstate.len()) as u64;
 
@@ -1755,6 +1806,7 @@ mod tests {
             memory: m,
             rootfs: Some(r),
             prefetch: Prefetch::default(),
+            save: None,
         };
         manifest.validate().unwrap();
         let objects = Arc::new(DirObjects {

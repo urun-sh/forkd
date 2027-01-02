@@ -60,17 +60,21 @@ pub fn lazy_root_of(snapshot_root: &Path) -> PathBuf {
 }
 
 /// The base a branch of a child spawned from `source_tag` deltas against:
-/// the tag itself when it is served lazily, else the base the tag was
-/// restored onto. `None` when the tag's rootfs has no lazy template under it.
+/// the tag itself when it is a lazily served template, else the base the tag
+/// was restored onto. `None` when the tag's rootfs has no template under it.
+/// A restored save is not a template: no other node can be asked for it, so
+/// a pause of its child stays self-contained.
 pub fn base_of_source(snapshot_root: &Path, source_tag: &str) -> Option<RootfsBase> {
     let manifest = lazy_root_of(snapshot_root).join(source_tag).join(MANIFEST);
     if manifest.exists() {
         let m = read_manifest(&manifest).ok()?;
-        return Some(RootfsBase {
-            tag: source_tag.to_string(),
-            digest: m.rootfs_digest()?,
-            memory_digest: Some(m.memory_digest()),
-        });
+        if m.save.is_none() {
+            return Some(RootfsBase {
+                tag: source_tag.to_string(),
+                digest: m.rootfs_digest()?,
+                memory_digest: Some(m.memory_digest()),
+            });
+        }
     }
     read_base(&snapshot_root.join(source_tag))
 }
@@ -552,6 +556,13 @@ mod engine {
             assert!(format!("{err:#}").contains("outside"), "{err:#}");
         }
 
+        fn chunk(len: u32) -> ChunkRef {
+            ChunkRef {
+                len,
+                ..Default::default()
+            }
+        }
+
         fn manifest(tag: &str, chunk: ChunkRef) -> LazyManifest {
             LazyManifest {
                 schema: SCHEMA,
@@ -569,6 +580,7 @@ mod engine {
                     chunks: vec![Some(chunk)],
                 }),
                 prefetch: Prefetch::default(),
+                save: None,
             }
         }
 
@@ -586,11 +598,11 @@ mod engine {
 
         #[test]
         fn the_base_digest_ignores_prefetch_and_follows_the_rootfs_chunks() {
-            let m = manifest("t", ChunkRef { offset: 0, len: 10 });
+            let m = manifest("t", chunk(10));
             let mut re_traced = m.clone();
             re_traced.prefetch.rootfs = vec![0];
             assert_eq!(m.rootfs_digest(), re_traced.rootfs_digest());
-            let repacked = manifest("t", ChunkRef { offset: 0, len: 11 });
+            let repacked = manifest("t", chunk(11));
             assert_ne!(m.rootfs_digest(), repacked.rootfs_digest());
         }
 
@@ -598,7 +610,7 @@ mod engine {
         fn a_branch_deltas_against_its_lazy_tag_or_the_base_its_tag_was_restored_onto() {
             let td = tempfile::tempdir().unwrap();
             let snaps = td.path().join("snapshots");
-            let m = manifest("omarchy", ChunkRef { offset: 0, len: 10 });
+            let m = manifest("omarchy", chunk(10));
             served(td.path(), &m, true);
             let base = base_of_source(&snaps, "omarchy").unwrap();
             assert_eq!(base.tag, "omarchy");
@@ -616,7 +628,7 @@ mod engine {
         fn the_base_rootfs_is_refused_when_its_digest_moved_or_it_is_not_hydrated() {
             let td = tempfile::tempdir().unwrap();
             let snaps = td.path().join("snapshots");
-            let m = manifest("omarchy", ChunkRef { offset: 0, len: 10 });
+            let m = manifest("omarchy", chunk(10));
             let dir = served(td.path(), &m, false);
             let base = base_of_source(&snaps, "omarchy").unwrap();
             let err = base_rootfs(&snaps, &base).unwrap_err();
@@ -650,7 +662,7 @@ mod engine {
         fn the_base_memory_is_refused_when_its_memory_moved_or_was_never_recorded() {
             let td = tempfile::tempdir().unwrap();
             let snaps = td.path().join("snapshots");
-            let m = manifest("omarchy", ChunkRef { offset: 0, len: 10 });
+            let m = manifest("omarchy", chunk(10));
             let dir = served(td.path(), &m, true);
             let base = base_of_source(&snaps, "omarchy").unwrap();
             assert_eq!(
@@ -660,7 +672,7 @@ mod engine {
 
             // The template re-snapshotted: same disk, other memory.
             let mut resnap = m.clone();
-            resnap.memory.chunks = vec![Some(ChunkRef { offset: 0, len: 7 })];
+            resnap.memory.chunks = vec![Some(chunk(7))];
             served(td.path(), &resnap, true);
             assert_eq!(
                 base_rootfs(&snaps, &base).unwrap(),

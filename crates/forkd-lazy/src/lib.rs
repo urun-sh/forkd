@@ -23,6 +23,9 @@
 //! The node side lives in [`serve`]: a FUSE view whose files fetch a chunk
 //! the first time anything reads it, so Firecracker restores from the
 //! template at once and the guest pulls only what it touches.
+//!
+//! The same format holds the incremental saves of a running sandbox (see
+//! `save`): there a chunk names one of several segment objects.
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -35,10 +38,17 @@ pub mod serve;
 #[cfg(target_os = "linux")]
 mod fuse;
 
+#[cfg(target_os = "linux")]
+pub mod save;
+
 pub mod delta;
 
-/// Format version of [`LazyManifest`].
+/// Format version of a template's [`LazyManifest`].
 pub const SCHEMA: u32 = 1;
+
+/// Format version of a save's manifest (`save` is set): an older forkd
+/// refuses it.
+pub const SAVE_SCHEMA: u32 = 2;
 
 /// Default chunk size: 4 MiB. Big enough that one range read amortizes the
 /// store's per-request latency; small enough that a fault on a cold chunk
@@ -50,17 +60,82 @@ pub const VMSTATE: &str = "vmstate";
 pub const MEMORY_OBJECT: &str = "memory.chunks";
 pub const ROOTFS_OBJECT: &str = "rootfs.chunks";
 
-/// One stored chunk: its byte range inside the file's object.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// One stored chunk: its byte range inside its object.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChunkRef {
     pub offset: u64,
     pub len: u32,
+    /// In a save, the index into [`SaveIndex::objects`] of the object that
+    /// holds the chunk; absent in a template, whose file names its object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object: Option<u32>,
+    /// In a save, sha256 of the uncompressed bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<Sha>,
+}
+
+/// A sha256, written as 64 hex digits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sha(pub [u8; 32]);
+
+impl Serialize for Sha {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&hex(&self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for Sha {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let s = String::deserialize(d)?;
+        let mut out = [0u8; 32];
+        if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(D::Error::custom("a sha256 is 64 hex digits"));
+        }
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).map_err(D::Error::custom)?;
+        }
+        Ok(Self(out))
+    }
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// One segment object a save reads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveObject {
+    /// `seg/<sha256 of the object>`, relative to the session's store prefix.
+    pub name: String,
+    /// Bytes of chunk frames the object held when it was written: what its
+    /// live share is measured against.
+    pub bytes: u64,
+}
+
+/// What makes a manifest a save rather than a template. A save is never the
+/// base of a delta.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveIndex {
+    /// 1 for a session's first save, then the previous save's plus one.
+    pub seq: u64,
+    /// Every object the manifest reads.
+    pub objects: Vec<SaveObject>,
+    /// The vmstate's frame, so a save is one segment and one manifest.
+    pub vmstate: ChunkRef,
+    pub vmstate_size: u64,
 }
 
 /// One lazily served file (`memory.bin` or `rootfs.ext4`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LazyFile {
-    /// Object name in the template's store directory.
+    /// Object name in the template's store directory; empty in a save.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub object: String,
     /// Logical size of the file in bytes.
     pub size: u64,
@@ -105,14 +180,21 @@ pub struct LazyManifest {
     pub rootfs: Option<LazyFile>,
     #[serde(default)]
     pub prefetch: Prefetch,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save: Option<SaveIndex>,
 }
 
 impl LazyManifest {
     /// Structural checks a node runs before trusting a manifest.
     pub fn validate(&self) -> Result<()> {
-        if self.schema != SCHEMA {
+        let schema = if self.save.is_some() {
+            SAVE_SCHEMA
+        } else {
+            SCHEMA
+        };
+        if self.schema != schema {
             bail!(
-                "lazy manifest schema {} (this forkd reads {SCHEMA})",
+                "lazy manifest schema {} (this forkd reads a template at {SCHEMA}, a save at {SAVE_SCHEMA})",
                 self.schema
             );
         }
@@ -134,12 +216,29 @@ impl LazyManifest {
                     f.size
                 );
             }
-            if f.object.contains('/') || f.object.is_empty() {
-                bail!("lazy manifest {name}: bad object name {:?}", f.object);
+            match &self.save {
+                None if f.object.contains('/') || f.object.is_empty() => {
+                    bail!("lazy manifest {name}: bad object name {:?}", f.object);
+                }
+                None => {}
+                Some(s) => {
+                    for c in f.chunks.iter().flatten() {
+                        s.check(c)?;
+                    }
+                }
             }
         }
         if self.rootfs.is_some() != self.rootfs_target.is_some() {
             bail!("lazy manifest: rootfs and rootfs_target must both be set or both absent");
+        }
+        if let Some(s) = &self.save {
+            s.check(&s.vmstate)?;
+            for o in &s.objects {
+                let hash = o.name.strip_prefix("seg/").unwrap_or_default();
+                if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    bail!("lazy manifest: bad segment name {:?}", o.name);
+                }
+            }
         }
         let check = |list: &[u32], f: Option<&LazyFile>, name: &str| -> Result<()> {
             let n = f.map(|f| f.chunks.len()).unwrap_or(0);
@@ -177,14 +276,18 @@ impl LazyManifest {
 
     fn file_digest(&self, f: &LazyFile) -> String {
         use sha2::{Digest, Sha256};
-        use std::fmt::Write as _;
         let index = serde_json::to_vec(&(self.chunk_size, f.size, &f.chunks))
             .expect("a chunk index serializes");
-        let mut hex = String::with_capacity(64);
-        for b in Sha256::digest(index) {
-            let _ = write!(hex, "{b:02x}");
+        hex(&Sha256::digest(index))
+    }
+}
+
+impl SaveIndex {
+    fn check(&self, c: &ChunkRef) -> Result<()> {
+        if c.sha256.is_none() || c.object.is_none_or(|i| i as usize >= self.objects.len()) {
+            bail!("lazy manifest: a save chunk without a sha256 or a listed object");
         }
-        hex
+        Ok(())
     }
 }
 
@@ -259,6 +362,7 @@ pub fn pack_reader(
                     let r = ChunkRef {
                         offset,
                         len: f.len() as u32,
+                        ..Default::default()
                     };
                     offset += f.len() as u64;
                     Some(r)
@@ -334,6 +438,7 @@ pub fn pack_snapshot(
         memory: mem,
         rootfs: root,
         prefetch: Prefetch::default(),
+        save: None,
     };
     manifest.validate()?;
     write_manifest(&out.join(MANIFEST), &manifest)?;
@@ -429,6 +534,7 @@ mod tests {
             },
             rootfs: None,
             prefetch: Prefetch::default(),
+            save: None,
         };
         assert!(m.validate().is_err(), "8193 bytes need 3 chunks");
         let mut ok = m.clone();

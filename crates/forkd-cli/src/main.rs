@@ -568,6 +568,25 @@ enum Cmd {
         #[arg(long, env = "FORKD_HUB_URL")]
         hub: Option<String>,
     },
+    /// Save a running sandbox's branch snapshot incrementally: memory and
+    /// disk in 1 MiB chunks, only those that differ from the previous save
+    /// into one new segment object, plus a manifest a node restores lazily.
+    /// Prints one JSON object: what to upload, its size, the seconds taken
+    /// and the segments the previous save no longer shares.
+    Save {
+        /// Tag of the local branch snapshot to save.
+        #[arg(long)]
+        tag: String,
+        /// Output directory: `segment` and `manifest.json`.
+        #[arg(long, short)]
+        out: PathBuf,
+        /// `manifest.json` of the last save that is durably in the store.
+        #[arg(long)]
+        previous: Option<PathBuf>,
+        /// zstd level per chunk.
+        #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(i32).range(1..=22))]
+        level: i32,
+    },
     /// Write a template's lazy store directory: `manifest.json`, `vmstate`,
     /// `memory.chunks`, `rootfs.chunks`. Each 4 MiB chunk is its own zstd
     /// frame (all-zero chunks are not stored), so a node serves the
@@ -1083,6 +1102,12 @@ fn main() -> Result<()> {
             memory_delta,
         ),
         Cmd::Unpack { path, tag, force } => unpack_cmd(path, tag, force),
+        Cmd::Save {
+            tag,
+            out,
+            previous,
+            level,
+        } => save_cmd(tag, out, previous, level),
         Cmd::LazyPack {
             tag,
             pack,
@@ -1418,6 +1443,41 @@ fn delta_base(
         None
     };
     Some((base, rootfs, memory))
+}
+
+#[cfg(target_os = "linux")]
+fn save_cmd(tag: String, out: PathBuf, previous: Option<PathBuf>, level: i32) -> Result<()> {
+    validate_tag(&tag)?;
+    let snap = load_snapshot_meta(&snapshot_dir(&tag))?;
+    if snap.parent_tag.is_some() {
+        bail!("'{tag}' is a chained snapshot; a save takes a flat branch");
+    }
+    if !snap.volumes.is_empty() {
+        bail!("'{tag}' has volumes; a save holds only memory and rootfs");
+    }
+    let report = forkd_lazy::save::save(&forkd_lazy::save::SaveInput {
+        tag: &tag,
+        vmstate: &snap.vmstate,
+        memory: &snap.memory,
+        rootfs: snap.rootfs.as_deref(),
+        previous: previous.as_deref(),
+        out: &out,
+        level,
+    })?;
+    eprintln!(
+        "✓ saved '{tag}': {} of {} chunks changed, {} to upload in {:.1}s",
+        report.changed_chunks,
+        report.chunks,
+        hub::human_bytes(report.uploaded_bytes),
+        report.seconds,
+    );
+    println!("{}", serde_json::to_string(&report)?);
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn save_cmd(_: String, _: PathBuf, _: Option<PathBuf>, _: i32) -> Result<()> {
+    bail!("forkd save is Linux-only")
 }
 
 fn lazy_pack_cmd(

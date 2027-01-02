@@ -1635,6 +1635,7 @@ pub fn lazy_pack_from_pack(
         memory,
         rootfs,
         prefetch: forkd_lazy::Prefetch::default(),
+        save: None,
     };
     lazy.validate()?;
     forkd_lazy::write_manifest(&out.join(forkd_lazy::MANIFEST), &lazy)?;

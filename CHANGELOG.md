@@ -6,6 +6,15 @@ Versioning](https://semver.org/spec/v2.0.0.html) once it reaches
 
 ## Unreleased
 
+### `forkd save`: incremental saves of a running sandbox
+
+`forkd save --tag <branch> --out <dir> [--previous <manifest.json>]` splits
+a branch snapshot's memory and disk into 1 MiB chunks and writes only those
+that differ from the previous save into one new segment, plus a manifest.
+It prints the bytes to upload, the seconds taken and the segments no longer
+read. A node restores a save through `POST /v1/snapshots/:tag/lazy` without
+downloading it first. A save's manifest (schema 2) is never a delta base.
+
 ### Firecracker can run under its jailer
 
 Set `FORKD_JAIL_UID_BASE` and every VM starts through `jailer`: chroot,
